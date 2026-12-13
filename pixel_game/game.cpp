@@ -196,7 +196,8 @@ void swingHits(Player& p, int x, int y);
 void damageEnemy(int cell, int x, int y, int damage);
 void updateEnemies(int cell);
 int dirTowards(int x, int y, int tx, int ty);
-bool shootAtLinedUp(int cell, int i, bool seesGhosts);
+bool shootAtLinedUp(int cell, int i, bool silver);
+bool clearShot(int cell, int x, int y, int tx, int ty);
 bool anyoneLinedUp(int cell, int i);
 bool fireEveryWay(int cell, int i);
 bool chase(int cell, int i);
@@ -725,11 +726,10 @@ void movePlayer(Player& p, int dir) {
     y = (y + HEIGHT) % HEIGHT;
   }
   char& t = tileAt(cell, x, y);
-  if (t == T_KEY_DOOR && p.keys > 0) {    // walking into a key door uses a key
+  if (t == T_KEY_DOOR && p.keys > 0) {    // walking into a key door uses a key, and you go through
     p.keys--;
     t = T_EMPTY;
     PLAY_IN(cell, SND_DOOR);
-    return;
   }
   if (walkable(cell, x, y)) placePlayer(p, cell, x, y);
 }
@@ -954,18 +954,19 @@ int dirTowards(int x, int y, int tx, int ty) {
   return -1;
 }
 
-// One shot toward each direction that has a player (or a ghost) lined up
-bool shootAtLinedUp(int cell, int i, bool seesGhosts) {
+// One shot toward each direction that has a player (or a ghost) lined up.
+// Silver enemies also see ghosts, and only shoot when nothing is in the way.
+bool shootAtLinedUp(int cell, int i, bool silver) {
   int x = i % WIDTH, y = i / WIDTH;
   bool aim[4] = {};
+  auto target = [&](int tx, int ty) {
+    int d = dirTowards(x, y, tx, ty);
+    if (d >= 0 && (!silver || clearShot(cell, x, y, tx, ty))) aim[d] = true;
+  };
   for (Player& p : players) {
     if (!canBeHit(p) || p.cell != cell) continue;
-    int d = dirTowards(x, y, p.x, p.y);
-    if (d >= 0) aim[d] = true;
-    if (seesGhosts && p.ghost) {
-      d = dirTowards(x, y, p.ghostX, p.ghostY);
-      if (d >= 0) aim[d] = true;
-    }
+    target(p.x, p.y);
+    if (silver && p.ghost) target(p.ghostX, p.ghostY);
   }
   bool fired = false;
   for (int d = 0; d < 4; d++) {
@@ -974,6 +975,15 @@ bool shootAtLinedUp(int cell, int i, bool seesGhosts) {
     fired = true;
   }
   return fired;
+}
+
+// Nothing solid between (x, y) and (tx, ty), which are in a straight line
+bool clearShot(int cell, int x, int y, int tx, int ty) {
+  int dx = sign(tx - x), dy = sign(ty - y);
+  for (x += dx, y += dy; x != tx || y != ty; x += dx, y += dy) {
+    if (blocks(tileAt(cell, x, y)) || moverAt(cell, x, y)) return false;
+  }
+  return true;
 }
 
 bool anyoneLinedUp(int cell, int i) {
@@ -1325,26 +1335,19 @@ uint32_t emeraldColor(int x, int y) {
   return emeraldDark[y * WIDTH + x] ? COLOR_EMERALD_DARK : COLOR_EMERALD;
 }
 
-// The color of each map character
+// The color of a map character right now, from TILE_LOOKS in level.h
 uint32_t tileColor(char t, int x, int y) {
-  bool blinkOn = (millis() / 250) % 2;
-  if (isDoor(t))   return COLOR_DOOR;
-  if (isButton(t)) return blinkOn ? COLOR_DOOR : 0;
-  switch (t) {
-    case T_WALL:
-    case T_SECRET:
-    case T_LASER:
-    case T_LASER_WAIT: return emeraldColor(x, y);
-    case T_FIRE:       return fireColor(x, y);
-    case T_ENEMY:      return COLOR_ENEMY;
-    case T_CHASER:     return COLOR_CHASER;
-    case T_SILVER:     return COLOR_SILVER;
-    case T_KEY_DOOR:   return COLOR_KEY;
-    case T_KEY:        return blinkOn ? COLOR_KEY : 0;
-    case T_POWERUP:    return blinkOn ? COLOR_POWERUP : 0;
-    case T_SWORD:      return (millis() / SWORD_BLINK_MS) % 2 ? COLOR_WHITE : 0;
-    default:           return 0;
+  for (const TileLook& look : TILE_LOOKS) {
+    if (look.c != t) continue;
+    switch (look.look) {
+      case LOOK_SOLID:      return look.color;
+      case LOOK_BLINK:      return (millis() / BLINK_MS) % 2 ? look.color : 0;
+      case LOOK_FAST_BLINK: return (millis() / SWORD_BLINK_MS) % 2 ? look.color : 0;
+      case LOOK_FIRE:       return fireColor(x, y);
+      case LOOK_EMERALD:    return emeraldColor(x, y);
+    }
   }
+  return 0;
 }
 
 // =====================================================================

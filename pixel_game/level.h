@@ -34,8 +34,44 @@ inline bool hasHealth(char t) { return t == T_ENEMY || t == T_CHASER; }   // can
 inline bool isPickup(char t)  { return t == T_POWERUP || t == T_SWORD; }
 inline bool isMover(char t)   { return t == T_MOVER_X || t == T_MOVER_Y || t == T_PHASER_X || t == T_PHASER_Y; }
 
-// Squares that stop players, ghosts, and projectiles.
-// (Colors for every character are in tileColor() in game.cpp.)
+// =====================================================================
+// How each map character looks in the game. LevelMaker's color preview
+// reads this table too, so changing a look here changes it in both.
+//   LOOK_SOLID       always this color
+//   LOOK_BLINK       this color, then off, switching every BLINK_MS
+//   LOOK_FAST_BLINK  the same, every SWORD_BLINK_MS
+//   LOOK_FIRE        flickering FIRE_RGB
+//   LOOK_EMERALD     shimmering COLOR_EMERALD with the glint
+// Anything not listed (like empty floor) is off.
+// =====================================================================
+enum Look { LOOK_SOLID, LOOK_BLINK, LOOK_FAST_BLINK, LOOK_FIRE, LOOK_EMERALD };
+struct TileLook { char c; Look look; uint32_t color; };
+
+const TileLook TILE_LOOKS[] = {
+  {T_WALL,       LOOK_EMERALD,    0},
+  {T_SECRET,     LOOK_EMERALD,    0},
+  {T_LASER,      LOOK_EMERALD,    0},
+  {T_LASER_WAIT, LOOK_EMERALD,    0},
+  {T_MOVER_X,    LOOK_EMERALD,    0},
+  {T_MOVER_Y,    LOOK_EMERALD,    0},
+  {T_PHASER_X,   LOOK_EMERALD,    0},
+  {T_PHASER_Y,   LOOK_EMERALD,    0},
+  {T_FIRE,       LOOK_FIRE,       0},
+  {T_PLAYER,     LOOK_SOLID,      PLAYER_COLORS[0]},   // where players join
+  {T_ENEMY,      LOOK_SOLID,      COLOR_ENEMY},
+  {T_CHASER,     LOOK_SOLID,      COLOR_ENEMY},
+  {T_SILVER,     LOOK_SOLID,      COLOR_SILVER},
+  {T_KEY,        LOOK_BLINK,      COLOR_KEY},
+  {T_KEY_DOOR,   LOOK_SOLID,      COLOR_KEY},
+  {T_POWERUP,    LOOK_BLINK,      COLOR_POWERUP},
+  {T_SWORD,      LOOK_FAST_BLINK, COLOR_WHITE},
+  {'I', LOOK_SOLID, COLOR_DOOR}, {'J', LOOK_SOLID, COLOR_DOOR}, {'K', LOOK_SOLID, COLOR_DOOR},
+  {'L', LOOK_SOLID, COLOR_DOOR}, {'M', LOOK_SOLID, COLOR_DOOR},
+  {'i', LOOK_BLINK, COLOR_DOOR}, {'j', LOOK_BLINK, COLOR_DOOR}, {'k', LOOK_BLINK, COLOR_DOOR},
+  {'l', LOOK_BLINK, COLOR_DOOR}, {'m', LOOK_BLINK, COLOR_DOOR},
+};
+
+// Squares that stop players, ghosts, and projectiles
 inline bool blocks(char t) {
   switch (t) {
     case T_WALL:
@@ -76,288 +112,107 @@ struct Cell { int x, y; char map[CELL_SIZE + 1]; };
 
 // LEVELMAKER START: LevelMaker's Export replaces everything between these two lines
 const Cell LEVEL[] = {
-  {-1, -2,
-    "wwwwwnnnn"
-    "nnnnwwnnn"
-    "nnnnnwfnn"
-    "nnnnnnwZn"
-    "nnndnnwnw"
-    "nnnnnnnnw"
-    "nnEnnnnnn"
-    "nnnnnnnww"
-    "nnnnnnnnw"},
-  {0, -2,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnn9ndnn"
-    "fnnnnnnnn"
-    "swnnnnnnn"
-    "nwfnnnnnn"
-    "nnwwnnnnn"},
   {-1, -1,
-    "nnnnnnnnw"
-    "ennnnnnnw"
-    "nnnnnnnnw"
-    "Enennnnnw"
-    "nnnEnnnnw"
-    "nEnnennnw"
-    "nnnnnnenw"
-    "nnEnEnnnw"
-    "wwwwwwwww"},
+    "wwwwwwwww"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wwwwnwwww"},
   {0, -1,
-    "nxnwfnnnn"
-    "nnxnwwndn"
-    "nnnxnwfnn"
-    "nnnnxnwwn"
-    "nnnxnnnwn"
-    "nnxnnenwn"
-    "nxnnnnnwn"
-    "xnnnnnnwh"
-    "nnnnnnnww"},
-  {1, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwwwwwwww"},
-  {2, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwwwwwwww"},
-  {3, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwwwwwwww"},
-  {4, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnw"
-    "nnnnnnnwj"
-    "nnnnwwwwn"
-    "nnnnwwwJw"
-    "wwwzwwwnw"
-    "ssnnnnnnw"},
-  {5, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwnnnnnnn"
-    "Jnnnnnnnn"
-    "wwnnnnnnn"
-    "jwnnnnnnn"
-    "nwnnnnnnn"},
+    "wwwwwwwww"
+    "wnnnnnnnw"
+    "wnEnnnEnw"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wnnnnnnnw"
+    "wnnwnwnnw"
+    "wnnnnnnnw"
+    "wwwwnwwww"},
   {-1, 0,
-    "wwwwwwwnw"
-    "nLKJIlDyD"
-    "nwwwwwwnw"
-    "nnnnfkDyD"
-    "nnnnwwwnw"
-    "nnnnfjDyD"
-    "nn8nwwwnw"
-    "nnnnfiDyD"
-    "ennnwwwnw"},
-  {0, 0,
-    "wnnnnnnwj"
-    "Jnnnnnnww"
-    "wnennnnnn"
-    "Jnnwnwnnn"
-    "wnnnunnnn"
-    "Jnnwnwnnn"
-    "wnnnnnwnn"
-    "Jnnnnnnwn"
-    "wnennnnnn"},
-  {1, 0,
-    "sssssssss"
-    "wfwfwfwfw"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnEnn"
-    "nnnnnnnnE"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wzwzwzwzw"},
-  {2, 0,
-    "nnnnnnnnn"
-    "wwwwwwwww"
-    "nnnnEnnEn"
-    "nnnEnnEnn"
-    "nnnnEnnEn"
-    "nnnnEnEn8"
-    "nnnEnnnEn"
-    "nnnnEnEnn"
-    "fnnnnnnnf"},
-  {3, 0,
-    "JssZnnnnn"
-    "wzwwwzwww"
-    "nnnnnnzwj"
-    "nnnnnnwww"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nwwzzwwwn"
-    "fwmwmwiwf"},
-  {4, 0,
-    "Dswwwwwww"
-    "wwfn9nfnw"
-    "snnnnnnnw"
-    "whnnnnnhw"
-    "wnnnnnnnw"
     "wwwwDwwww"
+    "wnnnnnenw"
     "wnnnnnnnw"
-    "wnznnnznw"
-    "wnnnnnnnw"},
-  {5, 0,
-    "nwwwwwwww"
-    "nsnnnnnnZ"
-    "nwwwwwwws"
-    "nwEndnnnn"
-    "nw9hnnnnn"
-    "nwnnnnnnn"
-    "nwwwwwwws"
-    "nsnnnnnnZ"
-    "nwwwwwwww"},
-  {6, 0,
-    "nnnnnnnnn"
+    "wnnwnwnnw"
     "wnnnnnnnn"
-    "ewnnnnnnn"
-    "nnwnnnnnn"
-    "nnnwnnnnn"
-    "nnnnwnnnn"
-    "nnnnfwnnn"
-    "nnnnffwnn"
-    "nnnnfwnnn"},
-  {-1, 1,
+    "wnnwnwnnw"
+    "wnnnnnnnw"
+    "wnhnnnnnw"
+    "wwwwwwwww"},
+  {0, 0,
+    "wwwwnwwww"
+    "wdwnnnnnw"
+    "wsnnnnniw"
+    "wnnwwwnnw"
+    "Innnunnnn"
+    "wnnwwwnnw"
+    "wnennnnnw"
+    "wnnnnn8nw"
+    "wwwwnwwww"},
+  {1, 0,
     "wwwwwwwww"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"},
+    "wnnnnnn8w"
+    "wnfffffnw"
+    "wnnnnnnnw"
+    "nnnnxnnnn"
+    "wnnnnnnnw"
+    "wnfffffnw"
+    "wnnn9nnnw"
+    "wwwwnwwww"},
+  {2, 0,
+    "wwwwwwwww"
+    "wnnnnnnnw"
+    "wnwwwwwnw"
+    "wnwn9nwnw"
+    "nnwnnnwnw"
+    "wnwwnwwnw"
+    "wnnnnnnnw"
+    "wnnnEnnnw"
+    "wwwwwwwww"},
   {0, 1,
-    "wswwwwwww"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnn9nnnn"
-    "nnnn9nnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
+    "wwwwnwwww"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "znnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnZ"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wwwwnwwww"},
   {1, 1,
-    "nnnnnnnnn"
-    "nnnnnnnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnf"
-    "nnnnnnnnf"
-    "nnnnnnnnn"},
-  {2, 1,
-    "nnnnnnnnf"
-    "fffffffff"
-    "nfnfnfnfn"
-    "nfnnnfnnn"
-    "fnnnnfnfn"
-    "nnnfnnnnn"
-    "fnfnnfnfn"
-    "fnfnffnfn"
-    "nnnnffdnf"},
-  {3, 1,
-    "fssZssssf"
-    "fnnnnnnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnn9nnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "fnnnnnnnn"},
-  {4, 1,
-    "wnnnnnnnw"
-    "wnznnnznw"
+    "wwwwnwwww"
     "wnnnnnnnw"
     "wnnnnnnnw"
-    "nnnnnnnnw"
-    "wnznnnznw"
     "wnnnnnnnw"
-    "wnfn9nfnw"
-    "wwwwwwwss"},
-  {5, 1,
-    "nwnennnnn"
-    "nw9nnnnnn"
-    "nznnnnnnn"
-    "nwwwwwwff"
-    "nnnnnnnwf"
-    "wnnzwznnw"
-    "nzwnnnwnw"
-    "wwwwwwwnw"
-    "nnnnnnnnw"},
-  {6, 1,
-    "nnnnwnnnn"
-    "nnnwnnnnn"
-    "nnnnnnnnn"
-    "fwnnnnnnn"
-    "wnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {2, 2,
-    "nnnnffnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {3, 2,
-    "fnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
+    "wnhnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnn9w"
+    "wwwwwwwww"},
+  {0, 2,
+    "wwwwnwwww"
+    "wnnnnnnnw"
+    "wnYnnnynw"
+    "wnnnnnnnw"
+    "wnnwwwnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wwwwwwwww"},
 };
 
 // Which power-up each '9' gives: {cell x, cell y, square x, square y, power-up}
 const PowerUpSpot POWER_UPS[] = {
-  {0, -2, 4, 4, POWER_AEGIS},
-  {0, 1, 4, 4, POWER_BLAST},
-  {0, 1, 4, 5, POWER_IMMACULACY},
-  {3, 1, 4, 4, POWER_RUN},
-  {4, 0, 4, 1, POWER_IMMACULACY},
-  {4, 1, 4, 7, POWER_IMMACULACY},
-  {5, 0, 2, 4, POWER_C},
-  {5, 1, 2, 1, POWER_LUNGE},
+  {-1, -1, 4, 4, POWER_AEGIS},
+  {0, -1, 4, 4, POWER_BLAST},
+  {0, 1, 4, 7, POWER_RUN},
+  {0, 2, 4, 7, POWER_IMMACULACY},
+  {1, 0, 4, 7, POWER_LIGHTNING},
+  {1, 1, 7, 7, POWER_C},
+  {2, 0, 4, 3, POWER_LUNGE},
 };
 // LEVELMAKER END
 const int NUM_CELLS = sizeof(LEVEL) / sizeof(LEVEL[0]);

@@ -11,12 +11,20 @@ Run it with:  python levelmaker/levelmaker.py
 Controls:
     left click / drag      paint the selected block (clicking a dashed cell creates it).
                            Placing a 9 (or clicking one) asks which power-up it gives.
+    a block's key          selects it (Shift for capitals, like Z). Delete selects the delete tool.
+    Ctrl+Z                 undo (up to 10 steps)
     right click            clear a square, clear a cell, or delete a cell
     mouse wheel            scroll (hold Shift to scroll sideways)
+
+The color preview (the eye button) reads its colors from the sketch: the RGB(...)
+values and timings in pixel_game/pixel_config.h, which block uses which color in
+TILE_LOOKS in pixel_game/level.h, and the browser's GLOW in pixel_game/web_page.h.
 """
 import os
+import random
 import re
 import sys
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -26,6 +34,9 @@ GAP = 8                  # screen pixels between cells
 CELL_PX = SIZE * SQUARE
 STEP = CELL_PX + GAP
 EMPTY = 'n'
+DELETE = 'delete'        # the delete tool (not a map character)
+UNDO_STEPS = 10
+PREVIEW_MS = 40          # how often the color preview animates
 FONT = ('Consolas', 11, 'bold')
 SMALL_FONT = ('Consolas', 6)
 
@@ -40,9 +51,9 @@ TILES = [
     ('f', 'Fire. Flickering orange. Kills you on touch.'),
     ('e', 'Red enemy. Shoots at every player lined up with it. 3 health.'),
     ('E', 'Chaser. Red, like other enemies. Walks toward the closest player and hits them up close. 3 health.'),
-    ('h', 'Silver enemy. Fires fast and sees ghosts. Only its own shot, reflected back, kills it.'),
+    ('h', 'Silver enemy. Fires fast when it has a clear shot, and sees ghosts. Only its own shot, reflected back, kills it.'),
     ('d', 'Key. Blinking orange. Each one opens one key door.'),
-    ('D', 'Key door. Solid orange. Walk into it with a key to open it.'),
+    ('D', 'Key door. Solid orange. Walk into it with a key to open it and go through.'),
     ('9', 'Power-up. Blinking pink. When you place one, you pick which power-up it gives. '
           'The small letters under it show which.'),
     ('8', 'Sword upgrade. Blinking white. 1st: your swing spins to all four sides. 2nd: all eight squares.'),
@@ -52,6 +63,16 @@ TILES = [
     ('Y', 'Phasing wall, up and down. Starts up, passes through walls, bounces off edges.'),
 ] + [(door, f'Door {door}. Yellow. Opened by stepping on button {door.lower()} in the same cell.') for door in 'IJKLM'] \
   + [(btn, f'Button {btn}. Blinking yellow. Stepping on it opens every {btn.upper()} door in its cell.') for btn in 'ijklm']
+
+# Editor colors, for dark mode (the default) and light mode
+THEMES = {
+    True: {'canvas': '#1e1e1e', 'square': '#2d2d2d', 'grid': '#3a3a3a', 'text': '#e6e6e6', 'ghost': '#262626',
+           'ghost_line': '#555555', 'bar': '#252526', 'button': '#3a3a3a', 'selected': '#c9a227',
+           'status_bg': '#252526', 'status_fg': '#cccccc', 'icon': '#dddddd'},
+    False: {'canvas': '#bfbfbf', 'square': '#ffffff', 'grid': '#dddddd', 'text': '#000000', 'ghost': '#d4d4d4',
+            'ghost_line': '#9a9a9a', 'bar': '#d8d8d8', 'button': '#ffffff', 'selected': '#ffd84a',
+            'status_bg': '#efefef', 'status_fg': '#000000', 'icon': '#333333'},
+}
 
 
 # =====================================================================
@@ -65,9 +86,110 @@ def parent_folder():
 
 PARENT = parent_folder()
 LEVELS_DIR = os.path.join(PARENT, 'levels')
-LEVEL_H = os.path.join(PARENT, 'pixel_game', 'level.h')
+SKETCH = os.path.join(PARENT, 'pixel_game')
+LEVEL_H = os.path.join(SKETCH, 'level.h')
+CONFIG_H = os.path.join(SKETCH, 'pixel_config.h')
+WEB_PAGE_H = os.path.join(SKETCH, 'web_page.h')
 START_MARK = '// LEVELMAKER START'
 END_MARK = '// LEVELMAKER END'
+
+
+# =====================================================================
+# Game colors, read from the sketch so the preview always matches it
+# =====================================================================
+def read_file(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
+class GameLooks:
+    """Colors, timings, and which block looks like what, read from the C++ files."""
+
+    def __init__(self, config_h=None, level_h=None, web_page_h=None):
+        config, level = read_file(config_h or CONFIG_H), read_file(level_h or LEVEL_H)
+        rgb = r'RGB\((\d+),\s*(\d+),\s*(\d+)\)'
+        self.colors = {name: tuple(map(int, c)) for name, *c in re.findall(r'const uint32_t (\w+)\s*=\s*' + rgb, config)}
+        for name, alias in re.findall(r'const uint32_t (\w+)\s*=\s*(\w+);', config):   # COLOR_X = COLOR_Y;
+            if alias in self.colors:
+                self.colors[name] = self.colors[alias]
+        for name, body in re.findall(r'const uint32_t (\w+)\[\w*\]\s*=\s*\{(.*?)\};', config, re.S):   # color lists
+            for index, c in enumerate(re.findall(rgb, body)):
+                self.colors[f'{name}[{index}]'] = tuple(map(int, c))
+        self.rgb3 = {name: tuple(map(int, c)) for name, *c in
+                     re.findall(r'const uint8_t (\w+)\[3\]\s*=\s*\{(\d+),\s*(\d+),\s*(\d+)\}', config)}
+        self.numbers = {name: int(value) for name, value in
+                        re.findall(r'const (?:unsigned long|int)\s+(\w+)\s*=\s*(\d+)\s*;', config)}
+        chars = dict(re.findall(r"const char (T_\w+)\s*=\s*'(.)';", level))
+        table = re.search(r'TILE_LOOKS\[\]\s*=\s*\{(.*?)\n\};', level, re.S)
+        self.looks = {}                       # map character -> (look, (r, g, b))
+        for char, look, color in re.findall(r"\{\s*(T_\w+|'.')\s*,\s*LOOK_(\w+)\s*,\s*([\w\[\]]+)\s*\}",
+                                            table.group(1) if table else ''):
+            char = chars.get(char, char.strip("'"))
+            self.looks[char] = (look, self.colors.get(color, (0, 0, 0)))
+        glow = re.search(r'const GLOW = ([\d.]+);', read_file(web_page_h or WEB_PAGE_H))
+        self.glow = float(glow.group(1)) if glow else 0.3
+
+    def number(self, name, default):
+        return self.numbers.get(name, default)
+
+    def screen_color(self, rgb):
+        """An LED color as a screen color, brightened the same way the browser does it."""
+        return '#%02x%02x%02x' % tuple(round(255 * (c / 255) ** self.glow) for c in rgb)
+
+
+class Preview:
+    """Animates every square the way the game does: blinking, fire flicker, emerald shimmer and glint."""
+
+    def __init__(self, looks):
+        self.looks = looks
+        self.flicker, self.flip_at, self.dark = {}, {}, {}
+        self.glint, self.last_glint, self.last_tick = -1, 0.0, 0.0
+
+    @staticmethod
+    def flicker_step(level):                 # same as flickerStep() in game.cpp
+        level = max(0, min(40, level + random.randint(-10, 10)))
+        return 10 if level == 0 else 30 if level == 40 else level
+
+    def tick(self, now_ms):
+        """Moves the animations forward to now_ms."""
+        frames = max(1, round((now_ms - self.last_tick) / self.looks.number('FRAME_MS', 12)))
+        self.last_tick = now_ms
+        for key in self.flicker:
+            for _ in range(min(frames, 8)):
+                self.flicker[key] = self.flicker_step(self.flicker[key])
+        if self.glint >= 0:
+            if now_ms - self.last_glint >= self.looks.number('GLINT_STEP_MS', 50):
+                self.last_glint, self.glint = now_ms, self.glint - 1
+        elif now_ms - self.last_glint >= self.looks.number('GLINT_EVERY_MS', 3000):
+            self.last_glint, self.glint = now_ms, 2 * (SIZE - 1)
+
+    def color(self, char, key, now_ms):
+        """The screen color of a square. key = (cell x, cell y, square)."""
+        look, rgb = self.looks.looks.get(char, (None, (0, 0, 0)))
+        if look == 'BLINK':
+            rgb = rgb if (now_ms // self.looks.number('BLINK_MS', 250)) % 2 else (0, 0, 0)
+        elif look == 'FAST_BLINK':
+            rgb = rgb if (now_ms // self.looks.number('SWORD_BLINK_MS', 100)) % 2 else (0, 0, 0)
+        elif look == 'FIRE':
+            level = self.flicker.setdefault(key, random.randint(10, 30))
+            rgb = tuple(c * level // 40 for c in self.looks.rgb3.get('FIRE_RGB', (255, 80, 0)))
+        elif look == 'EMERALD':
+            i = key[2]
+            if i % SIZE + i // SIZE == self.glint:
+                rgb = self.looks.colors.get('COLOR_GLINT', (35, 100, 50))
+            else:
+                if now_ms >= self.flip_at.get(key, 0):
+                    self.dark[key] = not self.dark.get(key, random.random() < 0.5)
+                    self.flip_at[key] = now_ms + random.randint(self.looks.number('EMERALD_MIN_MS', 500),
+                                                                self.looks.number('EMERALD_MAX_MS', 1000))
+                name = 'COLOR_EMERALD_DARK' if self.dark[key] else 'COLOR_EMERALD'
+                rgb = self.looks.colors.get(name, (0, 45, 10))
+        elif look is None:
+            rgb = (0, 0, 0)
+        return self.looks.screen_color(rgb)
 
 
 # =====================================================================
@@ -183,8 +305,35 @@ def export_to_header(cells, powers, header=None):
 
 
 # =====================================================================
-# The app
+# Toolbar icons, drawn with shapes so they work everywhere and follow the theme
 # =====================================================================
+def draw_icon(canvas, name, color, background):
+    canvas.delete('all')
+    if name == 'undo':                       # an arrow going counterclockwise
+        canvas.create_arc(6, 5, 22, 21, start=90, extent=270, style='arc', outline=color, width=2)
+        canvas.create_line(14, 5, 9, 5, arrow='last', arrowshape=(6, 7, 4), fill=color, width=2)
+    elif name == DELETE:                     # a garbage can
+        canvas.create_line(6, 7, 22, 7, fill=color, width=2)
+        canvas.create_rectangle(11, 4, 17, 7, outline=color, width=2)
+        canvas.create_polygon(8, 9, 20, 9, 18, 23, 10, 23, outline=color, fill='', width=2)
+        for x in (12, 14, 16):
+            canvas.create_line(x, 12, x, 20, fill=color)
+    elif name == 'eye_open':
+        canvas.create_oval(4, 7, 24, 19, outline=color, width=2)
+        canvas.create_oval(10, 9, 18, 17, outline=color, fill=color)
+    elif name == 'eye_closed':
+        canvas.create_arc(4, 3, 24, 17, start=200, extent=140, style='arc', outline=color, width=2)
+        for x0, x1 in ((8, 6), (14, 14), (20, 22)):
+            canvas.create_line(x0, 16, x1, 21, fill=color, width=2)
+    elif name == 'moon':                     # dark mode is on
+        canvas.create_oval(6, 5, 22, 21, outline=color, fill=color)
+        canvas.create_oval(11, 2, 27, 18, outline=background, fill=background)
+    elif name == 'sun':                      # dark mode is off
+        canvas.create_oval(9, 8, 19, 18, outline=color, fill=color)
+        for dx, dy in ((0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)):
+            canvas.create_line(14 + 7 * dx, 13 + 7 * dy, 14 + 10 * dx, 13 + 10 * dy, fill=color, width=2)
+
+
 class Tooltip:
     """A little box that appears next to a widget while the mouse is over it."""
 
@@ -210,22 +359,29 @@ class Tooltip:
             self.tip = None
 
 
+# =====================================================================
+# The app
+# =====================================================================
 class LevelMaker(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.geometry('1100x760')
+        self.geometry('1100x780')
         self.cells = {(0, 0): blank_cell()}
         self.cells[(0, 0)][4 * SIZE + 4] = 'u'
         self.powers = {}
         self.path, self.dirty, self.tool = None, False, 'w'
+        self.history = []                    # snapshots for undo, newest last
+        self.dark, self.previewing, self.timer = True, False, None
         self.kinds = read_power_kinds()      # [(name, description)] from level.h
-        self.texts = {}                      # (cell x, cell y, square) -> the canvas text showing it
-        self.labels = {}                     # (cell x, cell y, square) -> the small power-up name under a 9
+        self.looks = GameLooks()
+        self.preview = Preview(self.looks)
+        self.rects, self.texts, self.labels = {}, {}, {}   # (cell x, cell y, square) -> canvas items
+        self.shown_colors = {}               # what each square's preview color is right now
         self.build_menu()
         self.build_toolbar()
         self.build_canvas()
         self.protocol('WM_DELETE_WINDOW', self.quit_app)
-        self.redraw()
+        self.apply_theme()
         self.update_title()
 
     # ---------- Layout ----------
@@ -240,25 +396,42 @@ class LevelMaker(tk.Tk):
         self.bind_all('<Control-o>', lambda e: self.open_file())
         self.bind_all('<Control-s>', lambda e: self.save_file())
         self.bind_all('<Control-e>', lambda e: self.export())
+        self.bind_all('<Control-z>', lambda e: self.undo())
+        self.bind('<Key>', self.on_key)
 
     def build_toolbar(self):
-        bar = tk.Frame(self, bg='#d8d8d8', padx=6, pady=6)
-        bar.pack(side='left', fill='y')
-        self.tool_labels = {}
+        self.bar = tk.Frame(self, padx=6, pady=6)
+        self.bar.pack(side='left', fill='y')
+        self.tool_widgets, self.icons = {}, {}
         for i, (char, tip) in enumerate(TILES):
-            label = tk.Label(bar, text=char, font=FONT, width=2, bg='white', relief='raised', borderwidth=2)
+            label = tk.Label(self.bar, text=char, font=FONT, width=2, relief='raised', borderwidth=2)
             label.grid(row=i // 2, column=i % 2, padx=2, pady=2)
             label.bind('<Button-1>', lambda e, c=char: self.select_tool(c))
             Tooltip(label, tip)
-            self.tool_labels[char] = label
-        self.select_tool(self.tool)
+            self.tool_widgets[char] = label
+        row = len(TILES) // 2 + 1
+        buttons = [
+            (DELETE, row, 0, lambda e: self.select_tool(DELETE),
+             'Delete tool (Delete key): click a cell to delete it. Asks first if anything is in it.'),
+            ('undo', row, 1, lambda e: self.undo(), f'Undo the last block you placed (Ctrl+Z). Remembers {UNDO_STEPS}.'),
+            ('eye', row + 1, 0, lambda e: self.toggle_preview(),
+             'Color preview: shows every square in its game colors, animated like the game.'),
+            ('theme', row + 1, 1, lambda e: self.toggle_dark(), 'Dark mode on or off.'),
+        ]
+        for name, r, column, action, tip in buttons:
+            icon = tk.Canvas(self.bar, width=28, height=26, highlightthickness=0, relief='raised', borderwidth=2)
+            icon.grid(row=r, column=column, padx=2, pady=(10 if r == row else 2, 2))
+            icon.bind('<Button-1>', action)
+            Tooltip(icon, tip)
+            self.icons[name] = icon
+        self.tool_widgets[DELETE] = self.icons[DELETE]
 
     def build_canvas(self):
-        self.status = tk.Label(self, anchor='w', padx=8, bg='#efefef')
+        self.status = tk.Label(self, anchor='w', padx=8)
         self.status.pack(side='bottom', fill='x')
         area = tk.Frame(self)
         area.pack(side='left', fill='both', expand=True)
-        self.canvas = tk.Canvas(area, bg='#bfbfbf', highlightthickness=0, xscrollincrement=1, yscrollincrement=1)
+        self.canvas = tk.Canvas(area, highlightthickness=0, xscrollincrement=1, yscrollincrement=1)
         down = tk.Scrollbar(area, orient='vertical', command=self.canvas.yview)
         across = tk.Scrollbar(area, orient='horizontal', command=self.canvas.xview)
         self.canvas.config(yscrollcommand=down.set, xscrollcommand=across.set)
@@ -271,10 +444,36 @@ class LevelMaker(tk.Tk):
                                   ('<Shift-MouseWheel>', self.on_wheel)]:
             self.canvas.bind(sequence, handler)
 
-    def select_tool(self, char):
-        self.tool_labels[self.tool].config(bg='white', relief='raised')
-        self.tool = char
-        self.tool_labels[char].config(bg='#ffd84a', relief='sunken')
+    def select_tool(self, tool):
+        self.tool = tool
+        self.style_toolbar()
+
+    # ---------- Theme ----------
+    def theme(self, part):
+        return THEMES[self.dark][part]
+
+    def toggle_dark(self):
+        self.dark = not self.dark
+        self.apply_theme()
+
+    def apply_theme(self):
+        self.bar.config(bg=self.theme('bar'))
+        self.status.config(bg=self.theme('status_bg'), fg=self.theme('status_fg'))
+        self.canvas.config(bg=self.theme('canvas'))
+        self.style_toolbar()
+        self.redraw()
+
+    def style_toolbar(self):
+        for tool, widget in self.tool_widgets.items():
+            chosen = tool == self.tool
+            widget.config(bg=self.theme('selected') if chosen else self.theme('button'), relief='sunken' if chosen else 'raised')
+            if tool != DELETE:
+                widget.config(fg=self.theme('text'))
+        for name, icon in self.icons.items():
+            if name != DELETE:
+                icon.config(bg=self.theme('button'))
+            shape = {'eye': 'eye_open' if self.previewing else 'eye_closed', 'theme': 'moon' if self.dark else 'sun'}.get(name, name)
+            draw_icon(icon, shape, self.theme('icon'), icon.cget('bg'))
 
     # ---------- Drawing ----------
     def origin(self, cx, cy):
@@ -285,28 +484,35 @@ class LevelMaker(tk.Tk):
         """Draws every cell, plus a ring of dashed cells around them that you can click to create."""
         c = self.canvas
         c.delete('all')
-        self.texts, self.labels = {}, {}
+        self.rects, self.texts, self.labels, self.shown_colors = {}, {}, {}, {}
         xs = [x for x, _ in self.cells] or [0]
         ys = [y for _, y in self.cells] or [0]
         self.min_x, self.max_x, self.min_y, self.max_y = min(xs) - 1, max(xs) + 1, min(ys) - 1, max(ys) + 1
+        hidden = 'hidden' if self.previewing else 'normal'
         for cy in range(self.min_y, self.max_y + 1):
             for cx in range(self.min_x, self.max_x + 1):
                 ox, oy = self.origin(cx, cy)
                 if (cx, cy) not in self.cells:
-                    c.create_rectangle(ox, oy, ox + CELL_PX, oy + CELL_PX, fill='#d4d4d4', outline='#9a9a9a', dash=(4, 4))
-                    c.create_text(ox + CELL_PX / 2, oy + CELL_PX / 2, text='+', fill='#9a9a9a', font=('Consolas', 28))
+                    c.create_rectangle(ox, oy, ox + CELL_PX, oy + CELL_PX, fill=self.theme('ghost'),
+                                       outline=self.theme('ghost_line'), dash=(4, 4))
+                    c.create_text(ox + CELL_PX / 2, oy + CELL_PX / 2, text='+', fill=self.theme('ghost_line'), font=('Consolas', 28))
                     continue
                 for i, char in enumerate(self.cells[(cx, cy)]):
                     x0, y0 = ox + (i % SIZE) * SQUARE, oy + (i // SIZE) * SQUARE
-                    c.create_rectangle(x0, y0, x0 + SQUARE, y0 + SQUARE, fill='white', outline='#dddddd')
-                    self.texts[(cx, cy, i)] = c.create_text(x0 + SQUARE / 2, y0 + SQUARE / 2 - 2, text=self.shown(char), font=FONT)
-                    self.labels[(cx, cy, i)] = c.create_text(x0 + SQUARE / 2, y0 + SQUARE - 4, text='', font=SMALL_FONT, fill='#c0208f')
+                    key = (cx, cy, i)
+                    self.rects[key] = c.create_rectangle(x0, y0, x0 + SQUARE, y0 + SQUARE, fill=self.theme('square'), outline=self.theme('grid'))
+                    self.texts[key] = c.create_text(x0 + SQUARE / 2, y0 + SQUARE / 2 - 2, text=self.shown(char),
+                                                    font=FONT, fill=self.theme('text'), state=hidden)
+                    self.labels[key] = c.create_text(x0 + SQUARE / 2, y0 + SQUARE - 4, text='', font=SMALL_FONT,
+                                                     fill='#d040a8', state=hidden)
                     self.update_label(cx, cy, i)
         self.cell_box = c.create_rectangle(0, 0, 0, 0, outline='#2f6fd6', width=3, state='hidden')
         self.square_box = c.create_rectangle(0, 0, 0, 0, outline='#e03030', width=2, state='hidden')
         width = GAP + (self.max_x - self.min_x + 1) * STEP
         height = GAP + (self.max_y - self.min_y + 1) * STEP
         c.config(scrollregion=(0, 0, width, height))
+        if self.previewing:
+            self.paint_preview()
 
     @staticmethod
     def shown(char):
@@ -318,13 +524,58 @@ class LevelMaker(tk.Tk):
             self.powers.pop((cx, cy, i), None)
         self.canvas.itemconfig(self.texts[(cx, cy, i)], text=self.shown(char))
         self.update_label(cx, cy, i)
+        self.shown_colors.pop((cx, cy, i), None)
         self.mark_dirty()
 
     def update_label(self, cx, cy, i):
         """Under a 9: the first three letters of the power-up it gives."""
         self.canvas.itemconfig(self.labels[(cx, cy, i)], text=self.powers.get((cx, cy, i), '')[:3])
 
-    # ---------- Mouse ----------
+    # ---------- Color preview ----------
+    def toggle_preview(self):
+        self.previewing = not self.previewing
+        if self.timer:                      # never more than one animation running
+            self.after_cancel(self.timer)
+            self.timer = None
+        self.style_toolbar()
+        self.redraw()
+        if self.previewing:
+            self.animate()
+
+    def animate(self):
+        self.paint_preview()
+        self.timer = self.after(PREVIEW_MS, self.animate)
+
+    def paint_preview(self):
+        """Colors every square for this moment. Only squares that changed are updated."""
+        now = time.monotonic() * 1000
+        self.preview.tick(now)
+        for (cx, cy, i), rect in self.rects.items():
+            color = self.preview.color(self.cells[(cx, cy)][i], (cx, cy, i), now)
+            if self.shown_colors.get((cx, cy, i)) != color:
+                self.canvas.itemconfig(rect, fill=color)
+                self.shown_colors[(cx, cy, i)] = color
+
+    # ---------- Undo ----------
+    def remember(self):
+        """Saves the level before a change, so undo can bring it back."""
+        self.history.append(({key: list(squares) for key, squares in self.cells.items()}, dict(self.powers)))
+        del self.history[:-UNDO_STEPS]
+
+    def undo(self):
+        if not self.history:
+            return
+        self.cells, self.powers = self.history.pop()
+        self.redraw()
+        self.mark_dirty()
+
+    # ---------- Keyboard and mouse ----------
+    def on_key(self, event):
+        if event.keysym == 'Delete':
+            self.select_tool(DELETE)
+        elif event.char and event.char in self.tool_widgets:
+            self.select_tool(event.char)
+
     def spot(self, event):
         """(cell x, cell y, square index) under the mouse, or None if it's between cells."""
         px, py = self.canvas.canvasx(event.x) - GAP, self.canvas.canvasy(event.y) - GAP
@@ -362,9 +613,20 @@ class LevelMaker(tk.Tk):
 
     def on_paint(self, event, clicked=False):
         spot = self.spot(event)
-        if not spot or (self.tool == '9' and not clicked):   # 9s are placed one click at a time
+        one_click_tool = self.tool in ('9', DELETE)       # these act on clicks, not drags
+        if not spot or (one_click_tool and not clicked):
             return
         cx, cy, i = spot
+        if self.tool == DELETE:
+            if (cx, cy) in self.cells:
+                self.ask_delete_cell(cx, cy)
+            return
+        if self.tool == '9':
+            self.ask_power_up(cx, cy, i, event)
+            return
+        if (cx, cy) in self.cells and self.cells[(cx, cy)][i] == self.tool:
+            return                          # nothing to change
+        self.remember()
         if (cx, cy) not in self.cells:      # clicking a dashed cell creates it
             before = self.origin(cx, cy)
             self.cells[(cx, cy)] = blank_cell()
@@ -375,11 +637,14 @@ class LevelMaker(tk.Tk):
                 for j, char in enumerate(squares):
                     if char == 'u':
                         self.set_square(x, y, j, EMPTY)
-        if self.tool == '9':
-            self.ask_power_up(cx, cy, i, event)
-        elif self.cells[(cx, cy)][i] != self.tool:
-            self.set_square(cx, cy, i, self.tool)
+        self.set_square(cx, cy, i, self.tool)
         self.on_hover(event)
+
+    def keep_in_place(self, cx, cy, before):
+        """After the grid grows left or up, scroll so the clicked cell stays under the mouse."""
+        after = self.origin(cx, cy)
+        self.canvas.xview_scroll(int(after[0] - before[0]), 'units')
+        self.canvas.yview_scroll(int(after[1] - before[1]), 'units')
 
     def ask_power_up(self, cx, cy, i, event):
         """A popup with a dropdown of every power-up. OK places the 9."""
@@ -405,6 +670,10 @@ class LevelMaker(tk.Tk):
         def place():
             name = choice.get()             # read it before closing: the dropdown goes away with the window
             win.destroy()
+            self.remember()
+            if (cx, cy) not in self.cells:
+                self.cells[(cx, cy)] = blank_cell()
+                self.redraw()
             if self.cells[(cx, cy)][i] != '9':
                 self.set_square(cx, cy, i, '9')
             self.powers[(cx, cy, i)] = name
@@ -419,11 +688,12 @@ class LevelMaker(tk.Tk):
         win.bind('<Escape>', lambda e: win.destroy())
         win.grab_set()                      # the level waits until you choose
 
-    def keep_in_place(self, cx, cy, before):
-        """After the grid grows left or up, scroll so the clicked cell stays under the mouse."""
-        after = self.origin(cx, cy)
-        self.canvas.xview_scroll(int(after[0] - before[0]), 'units')
-        self.canvas.yview_scroll(int(after[1] - before[1]), 'units')
+    def ask_delete_cell(self, cx, cy):
+        """Empty cells go right away. Cells with anything in them ask first."""
+        has_blocks = any(char != EMPTY for char in self.cells[(cx, cy)])
+        if has_blocks and not messagebox.askyesno('Delete cell', f'Cell ({cx}, {cy}) has blocks in it. Delete it anyway?'):
+            return
+        self.delete_cell(cx, cy)
 
     def on_right_click(self, event):
         spot = self.spot(event)
@@ -431,17 +701,23 @@ class LevelMaker(tk.Tk):
             return
         cx, cy, i = spot
         menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label='Clear this square', command=lambda: self.set_square(cx, cy, i, EMPTY))
+        menu.add_command(label='Clear this square', command=lambda: self.clear_square(cx, cy, i))
         menu.add_command(label=f'Clear cell ({cx}, {cy})', command=lambda: self.clear_cell(cx, cy))
         menu.add_separator()
         menu.add_command(label=f'Delete cell ({cx}, {cy})', command=lambda: self.delete_cell(cx, cy))
         menu.tk_popup(event.x_root, event.y_root)
 
+    def clear_square(self, cx, cy, i):
+        self.remember()
+        self.set_square(cx, cy, i, EMPTY)
+
     def clear_cell(self, cx, cy):
+        self.remember()
         for i in range(SIZE * SIZE):
             self.set_square(cx, cy, i, EMPTY)
 
     def delete_cell(self, cx, cy):
+        self.remember()
         del self.cells[(cx, cy)]
         self.powers = {key: name for key, name in self.powers.items() if key[:2] != (cx, cy)}
         self.redraw()
@@ -483,7 +759,7 @@ class LevelMaker(tk.Tk):
         except (OSError, ValueError) as error:
             messagebox.showerror('Could not open level', str(error))
             return
-        self.path, self.dirty = path, False
+        self.path, self.dirty, self.history = path, False, []
         self.redraw()
         self.update_title()
 

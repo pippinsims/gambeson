@@ -14,7 +14,7 @@
 
 // Which GPIO pin each button is wired to. The browser page uses this same order.
 enum { UP, DOWN, LEFT, RIGHT, BTN_A, BTN_B, NUM_BUTTONS };
-const int BUTTON_PINS[NUM_BUTTONS] = {14, 13, 26, 27, 25, 33};
+const int BUTTON_PINS[NUM_BUTTONS] = {14, 13, 26, 27, 33, 25};
 
 // =====================================================================
 // Hotspot
@@ -41,7 +41,8 @@ const unsigned long LASER_FIRE_MS  = 1000;
 const unsigned long HOLD_MS        = 250;   // hold B this long to shield
 const unsigned long COMBO_MS       = 60;    // A and B this close together = pressed at once
 const unsigned long MELEE_FLASH_MS = 30;    // per square of the melee swing
-const unsigned long SWORD_BLINK_MS = 100;   // how fast '8' tiles blink
+const unsigned long BLINK_MS       = 250;   // how fast keys, buttons, and '9's blink
+const unsigned long SWORD_BLINK_MS = 100;   // how fast '8's blink
 const unsigned long HURT_MS        = 400;   // health flash (and safety time) after a hit
 const unsigned long TEXT_SCROLL_MS = 90;
 const unsigned long HEALTH_TICK_MS = 400;
@@ -66,7 +67,8 @@ const int NOISE_RATE_US = 2000;             // higher = deeper static
 const int SONG_SHIFT    = 5;                // songs play this many octaves lower
 
 // =====================================================================
-// Colors (fire, emerald, and lightning are animated, see game.cpp)
+// Colors. Which map character uses which color is in TILE_LOOKS in level.h.
+// LevelMaker reads the RGB(...) values here for its color preview.
 // =====================================================================
 constexpr uint32_t RGB(uint8_t r, uint8_t g, uint8_t b) {
   return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
@@ -84,7 +86,6 @@ const uint32_t COLOR_SHIELD      = RGB(0, 0, 255);
 const uint32_t COLOR_PLAYER_SHOT = RGB(0, 0, 255);
 const uint32_t COLOR_ENEMY_SHOT  = RGB(255, 0, 255);
 const uint32_t COLOR_ENEMY       = RGB(255, 0, 0);
-const uint32_t COLOR_CHASER      = COLOR_ENEMY;
 const uint32_t COLOR_SILVER      = RGB(160, 160, 160);
 const uint32_t COLOR_DOOR        = RGB(255, 180, 0);
 const uint32_t COLOR_KEY         = RGB(255, 70, 0);
