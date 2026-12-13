@@ -23,7 +23,7 @@ const int BUTTON_PINS[NUM_BUTTONS] = {14, 13, 26, 27, 33, 25};
 // builds and uploads much faster (the WiFi library isn't compiled at all).
 #define USE_HOTSPOT 1
 
-#define HOTSPOT_NAME     "PixelGame"
+#define HOTSPOT_NAME     "Gambeson Multiplayer Network"
 #define HOTSPOT_PASSWORD "pixelgame"      // at least 8 characters
 #define MAX_BROWSERS     4
 #define MAX_PLAYERS      (MAX_BROWSERS + 1)   // browsers plus the device's own buttons
@@ -68,7 +68,8 @@ const int SONG_SHIFT    = 5;                // songs play this many octaves lowe
 
 // =====================================================================
 // Colors. Which map character uses which color is in TILE_LOOKS in level.h.
-// LevelMaker reads the RGB(...) values here for its color preview.
+// Gambeson Level Maker reads the RGB(...) values here for its color preview,
+// and browsers get the emerald and glint colors here for their tab icon.
 // =====================================================================
 constexpr uint32_t RGB(uint8_t r, uint8_t g, uint8_t b) {
   return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;

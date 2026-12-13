@@ -2,3 +2,4 @@ levelmaker/build/
 *.spec
 /levels/
 *.exe
+/w64devkit/

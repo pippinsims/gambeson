@@ -32,10 +32,10 @@ inline bool isButton(char t)  { return t >= 'i' && t <= 'm'; }
 inline bool isEnemy(char t)   { return t == T_ENEMY || t == T_CHASER || t == T_SILVER; }
 inline bool hasHealth(char t) { return t == T_ENEMY || t == T_CHASER; }   // can be hurt by hits and shots
 inline bool isPickup(char t)  { return t == T_POWERUP || t == T_SWORD; }
-inline bool isMover(char t)   { return t == T_MOVER_X || t == T_MOVER_Y || t == T_PHASER_X || t == T_PHASER_Y; }
+constexpr bool isMover(char t) { return t == T_MOVER_X || t == T_MOVER_Y || t == T_PHASER_X || t == T_PHASER_Y; }
 
 // =====================================================================
-// How each map character looks in the game. LevelMaker's color preview
+// How each map character looks in the game. Gambeson Level Maker's color preview
 // reads this table too, so changing a look here changes it in both.
 //   LOOK_SOLID       always this color
 //   LOOK_BLINK       this color, then off, switching every BLINK_MS
@@ -89,7 +89,7 @@ inline bool blocks(char t) {
 }
 
 // =====================================================================
-// Power-ups: every kind a '9' can give. LevelMaker reads this list, so a new
+// Power-ups: every kind a '9' can give. Gambeson Level Maker reads this list, so a new
 // kind added here (plus a case in collectPowerup() in game.cpp) shows up there.
 // =====================================================================
 enum PowerUp {
@@ -110,8 +110,8 @@ struct PowerUpSpot { int cellX, cellY, x, y; PowerUp power; };
 // =====================================================================
 struct Cell { int x, y; char map[CELL_SIZE + 1]; };
 
-// LEVELMAKER START: LevelMaker's Export replaces everything between these two lines
-const Cell LEVEL[] = {
+// LEVELMAKER START: Gambeson Level Maker's Export replaces everything between these two lines
+constexpr Cell LEVEL[] = {
   {-1, -1,
     "wwwwwwwww"
     "wnnnnnnnw"
@@ -216,3 +216,16 @@ const PowerUpSpot POWER_UPS[] = {
 };
 // LEVELMAKER END
 const int NUM_CELLS = sizeof(LEVEL) / sizeof(LEVEL[0]);
+
+// How many moving walls the level has, counted when the sketch is built, so
+// there's always room for every one of them
+constexpr int countMovers() {
+  int n = 0;
+  for (const Cell& cell : LEVEL) {
+    for (char t : cell.map) {
+      if (isMover(t)) n++;
+    }
+  }
+  return n;
+}
+const int NUM_MOVERS = countMovers();

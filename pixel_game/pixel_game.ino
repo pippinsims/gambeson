@@ -1,4 +1,4 @@
-// Pixel Game: a 9x9 LED adventure that friends can join from their browsers.
+// Gambeson: a 9x9 LED adventure that friends can join from their browsers.
 //
 // The device makes its own WiFi hotspot (name and password are in pixel_config.h).
 // Join it, open http://192.168.4.1, and play with W A S D to move, J for A,

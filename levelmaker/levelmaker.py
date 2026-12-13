@@ -1,10 +1,10 @@
-"""LevelMaker: draw Pixel Game levels, save them, and export them into the sketch.
+"""Gambeson Level Maker: draw Gambeson levels, save them, and export them into the sketch.
 
 Folder layout (the "parent" folder):
     pixel_game/       the Arduino sketch. Export writes into pixel_game/level.h
     levels/           saved .level files
     levelmaker/       this script, and build_exe.bat
-    LevelMaker.exe    made by build_exe.bat
+    gLevelMaker.exe   made by build_exe.bat
 
 Run it with:  python levelmaker/levelmaker.py
 
@@ -23,8 +23,11 @@ TILE_LOOKS in pixel_game/level.h, and the browser's GLOW in pixel_game/web_page.
 import os
 import random
 import re
+import struct
+import subprocess
 import sys
 import time
+import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -37,6 +40,7 @@ EMPTY = 'n'
 DELETE = 'delete'        # the delete tool (not a map character)
 UNDO_STEPS = 10
 PREVIEW_MS = 40          # how often the color preview animates
+THEME_CHECK_MS = 2000    # how often to check whether the computer switched between dark and light mode
 FONT = ('Consolas', 11, 'bold')
 SMALL_FONT = ('Consolas', 6)
 
@@ -68,10 +72,12 @@ TILES = [
 THEMES = {
     True: {'canvas': '#1e1e1e', 'square': '#2d2d2d', 'grid': '#3a3a3a', 'text': '#e6e6e6', 'ghost': '#262626',
            'ghost_line': '#555555', 'bar': '#252526', 'button': '#3a3a3a', 'selected': '#c9a227',
-           'status_bg': '#252526', 'status_fg': '#cccccc', 'icon': '#dddddd'},
+           'status_bg': '#252526', 'status_fg': '#cccccc', 'icon': '#dddddd', 'dim_text': '#a0a0a0',
+           'tip_bg': '#3a3a3a', 'tip_fg': '#e6e6e6', 'field': '#2d2d2d'},
     False: {'canvas': '#bfbfbf', 'square': '#ffffff', 'grid': '#dddddd', 'text': '#000000', 'ghost': '#d4d4d4',
             'ghost_line': '#9a9a9a', 'bar': '#d8d8d8', 'button': '#ffffff', 'selected': '#ffd84a',
-            'status_bg': '#efefef', 'status_fg': '#000000', 'icon': '#333333'},
+            'status_bg': '#efefef', 'status_fg': '#000000', 'icon': '#333333', 'dim_text': '#555555',
+            'tip_bg': '#ffffe0', 'tip_fg': '#000000', 'field': '#ffffff'},
 }
 
 
@@ -79,7 +85,7 @@ THEMES = {
 # Folders
 # =====================================================================
 def parent_folder():
-    if getattr(sys, 'frozen', False):        # running as LevelMaker.exe, which sits in the parent folder
+    if getattr(sys, 'frozen', False):        # running as gLevelMaker.exe, which sits in the parent folder
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -88,10 +94,53 @@ PARENT = parent_folder()
 LEVELS_DIR = os.path.join(PARENT, 'levels')
 SKETCH = os.path.join(PARENT, 'pixel_game')
 LEVEL_H = os.path.join(SKETCH, 'level.h')
+FONT_H = os.path.join(SKETCH, 'font.h')
 CONFIG_H = os.path.join(SKETCH, 'pixel_config.h')
 WEB_PAGE_H = os.path.join(SKETCH, 'web_page.h')
 START_MARK = '// LEVELMAKER START'
 END_MARK = '// LEVELMAKER END'
+
+
+# =====================================================================
+# Following the computer's dark or light mode
+# =====================================================================
+def system_prefers_dark():
+    """Whether the computer is set to dark mode (Windows, macOS, or GNOME-style Linux desktops)."""
+    try:
+        if sys.platform == 'win32':
+            import winreg
+            path = r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                return winreg.QueryValueEx(key, 'AppsUseLightTheme')[0] == 0
+        if sys.platform == 'darwin':
+            answer = subprocess.run(['defaults', 'read', '-g', 'AppleInterfaceStyle'], capture_output=True, text=True, timeout=2)
+            return 'dark' in answer.stdout.lower()
+        for setting in ('color-scheme', 'gtk-theme'):     # e.g. 'prefer-dark', or a theme like 'Adwaita-dark'
+            answer = subprocess.run(['gsettings', 'get', 'org.gnome.desktop.interface', setting],
+                                    capture_output=True, text=True, timeout=2)
+            if 'dark' in answer.stdout.lower():
+                return True
+        return False
+    except (OSError, ImportError, subprocess.SubprocessError):
+        return True                          # can't tell: dark
+
+
+def match_title_bar(window, dark):
+    """Asks Windows to draw a window's title bar dark or light. (Windows only: other
+    systems already draw title bars to match their own theme.)"""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        window.update()                      # the title bar only exists once the window is on screen
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1 if dark else 0)
+        for attribute in (20, 19):           # DWMWA_USE_IMMERSIVE_DARK_MODE; 19 on early Windows 10
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x37)   # redraw the frame now (no move, size, or focus change)
+    except (AttributeError, OSError):
+        pass                                 # an older Windows without dark title bars
 
 
 # =====================================================================
@@ -233,7 +282,7 @@ def sorted_cells(cells):
 
 
 def write_level(path, cells, powers):
-    lines = ['# Pixel Game level, made with LevelMaker']
+    lines = ['# Gambeson level, made with Gambeson Level Maker']
     for x, y in sorted_cells(cells):
         lines.append(f'cell {x} {y}')
         lines += [''.join(cells[(x, y)][r * SIZE:(r + 1) * SIZE]) for r in range(SIZE)]
@@ -273,7 +322,7 @@ def level_problems(cells, powers, kinds):
 
 def to_cpp(cells, powers):
     """The level as the C++ for level.h: the LEVEL rooms, and the POWER_UPS list."""
-    lines = ['const Cell LEVEL[] = {']
+    lines = ['constexpr Cell LEVEL[] = {']
     for x, y in sorted_cells(cells):
         lines.append(f'  {{{x}, {y},')
         for r in range(SIZE):
@@ -302,6 +351,149 @@ def export_to_header(cells, powers, header=None):
     after_start = text.index('\n', start) + 1
     with open(header, 'w', encoding='utf-8') as f:
         f.write(text[:after_start] + to_cpp(cells, powers) + text[end:])
+
+
+# =====================================================================
+# The app icon: the toolbar's 9 button, as it looks in dark mode
+# =====================================================================
+ICON_SIZES = (16, 32, 64)                    # for the window and popups
+ICO_SIZES = (16, 24, 32, 48, 64, 256)        # for gLevelMaker.exe (File Explorer uses the big ones)
+# The button's raised edge, sampled from a screenshot of it in dark mode:
+# outer light, inner light (top and left), inner dark, outer dark (bottom and right)
+BUTTON_EDGES = ((0x93, 0x93, 0x93), (0x6b, 0x6b, 0x6b), (0x29, 0x29, 0x29), (0x11, 0x11, 0x11))
+
+
+def glyph_coverage(char, size):
+    """How much of each pixel the character covers (0 to 255), as a size x size grid.
+    On Windows it's drawn in the toolbar's own font. Elsewhere, the game's pixel font."""
+    if sys.platform == 'win32':
+        try:
+            return windows_glyph(char, size)
+        except (AttributeError, OSError, ValueError):
+            pass
+    return pixel_glyph(char, size)
+
+
+def windows_glyph(char, size):
+    """Asks Windows to draw the character in the toolbar's font (FONT), white on black."""
+    import ctypes
+    from ctypes import wintypes
+    gdi32, user32 = ctypes.windll.gdi32, ctypes.windll.user32
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [('biSize', wintypes.DWORD), ('biWidth', wintypes.LONG), ('biHeight', wintypes.LONG),
+                    ('biPlanes', wintypes.WORD), ('biBitCount', wintypes.WORD), ('biCompression', wintypes.DWORD),
+                    ('biSizeImage', wintypes.DWORD), ('biXPelsPerMeter', wintypes.LONG), ('biYPelsPerMeter', wintypes.LONG),
+                    ('biClrUsed', wintypes.DWORD), ('biClrImportant', wintypes.DWORD)]
+
+    # Exact argument types, so 64-bit Windows handles pass through correctly
+    gdi32.CreateCompatibleDC.argtypes, gdi32.CreateCompatibleDC.restype = [wintypes.HDC], wintypes.HDC
+    gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.POINTER(BITMAPINFOHEADER), wintypes.UINT,
+                                       ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.CreateFontW.argtypes = [ctypes.c_int] * 5 + [wintypes.DWORD] * 8 + [wintypes.LPCWSTR]
+    gdi32.CreateFontW.restype = wintypes.HFONT
+    gdi32.SelectObject.argtypes, gdi32.SelectObject.restype = [wintypes.HDC, wintypes.HGDIOBJ], wintypes.HGDIOBJ
+    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+
+    dc = gdi32.CreateCompatibleDC(None)
+    info = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), size, -size, 1, 32, 0, 0, 0, 0, 0, 0)   # top row first
+    bits = ctypes.c_void_p()
+    bitmap = gdi32.CreateDIBSection(dc, ctypes.byref(info), 0, ctypes.byref(bits), None, 0)
+    weight = 700 if 'bold' in FONT else 400
+    font = gdi32.CreateFontW(-int(size * 0.75), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, FONT[0])   # 4 = smooth edges
+    try:
+        if not dc or not bitmap or not bits.value or not font:
+            raise OSError('Windows could not draw the icon')
+        gdi32.SelectObject(dc, bitmap)
+        gdi32.SelectObject(dc, font)
+        gdi32.SetBkMode(dc, 1)                                   # transparent: keep the black background
+        gdi32.SetTextColor(dc, 0x00FFFFFF)
+        rect = wintypes.RECT(0, 0, size, size)
+        user32.DrawTextW(dc, char, 1, ctypes.byref(rect), 0x25)  # centered both ways, on one line
+        gdi32.GdiFlush()
+        data = ctypes.string_at(bits.value, size * size * 4)     # blue, green, red, unused, for each pixel
+    finally:
+        for handle in (font, bitmap):
+            if handle:
+                gdi32.DeleteObject(handle)
+        if dc:
+            gdi32.DeleteDC(dc)
+    return [[data[(y * size + x) * 4 + 1] for x in range(size)] for y in range(size)]
+
+
+def pixel_glyph(char, size):
+    """The character from the game's own 5-row font (font.h), scaled to fill the icon."""
+    found = re.search(r"\{'" + re.escape(char) + r"',\s*\{(.*?)\}\}", read_file(FONT_H))
+    rows = re.findall(r'"([^"]*)"', found.group(1)) if found else ['###', '#.#', '###', '..#', '###']
+    cell = max(1, (size // 2) // len(rows))      # half the icon's height, like on the button
+    left = (size - cell * len(rows[0])) // 2
+    top = (size - cell * len(rows)) // 2
+    grid = [[0] * size for _ in range(size)]
+    for r, row in enumerate(rows):
+        for c, mark in enumerate(row):
+            if mark == '#':
+                for y in range(top + r * cell, top + (r + 1) * cell):
+                    for x in range(left + c * cell, left + (c + 1) * cell):
+                        grid[y][x] = 255
+    return grid
+
+
+def centered(grid):
+    """Moves whatever is drawn in the grid to its exact middle."""
+    size = len(grid)
+    marked = [(y, x) for y in range(size) for x in range(size) if grid[y][x]]
+    if not marked:
+        return grid
+    top, bottom = min(y for y, _ in marked), max(y for y, _ in marked)
+    left, right = min(x for _, x in marked), max(x for _, x in marked)
+    dy, dx = (size - 1 - bottom - top) // 2, (size - 1 - right - left) // 2
+    moved = [[0] * size for _ in range(size)]
+    for y, x in marked:
+        moved[y + dy][x + dx] = grid[y][x]
+    return moved
+
+
+def icon_pixels(size):
+    """The icon as rows of (r, g, b): the dark-mode 9 button, edge to edge."""
+    face, text = (tuple(int(THEMES[True][part][i:i + 2], 16) for i in (1, 3, 5)) for part in ('button', 'text'))
+    rows = [[tuple(round(f + (t - f) * c / 255) for f, t in zip(face, text)) for c in row]
+            for row in centered(glyph_coverage('9', size))]
+    edge = max(1, round(size / 14))          # the button is about 28 pixels wide, with a 2-pixel edge
+    outer = (edge + 1) // 2
+    for ring in range(edge):                 # light on the top and left, dark on the bottom and right
+        light, dark = (BUTTON_EDGES[0], BUTTON_EDGES[3]) if ring < outer else (BUTTON_EDGES[1], BUTTON_EDGES[2])
+        far = size - 1 - ring
+        for k in range(ring, far + 1):
+            rows[ring][k] = light if k < far else dark      # top row (its right end belongs to the dark side)
+            rows[k][ring] = light                           # left column, all the way down
+            rows[far][k] = dark if k > ring else light      # bottom row
+            rows[k][far] = dark                             # right column
+    return rows
+
+
+def write_ico(path):
+    """Saves the icon as a Windows .ico file (used for gLevelMaker.exe itself)."""
+    def png(rows):
+        size = len(rows)
+        raw = b''.join(b'\x00' + bytes(v for pixel in row for v in pixel + (255,)) for row in rows)
+        def chunk(kind, data):
+            return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xFFFFFFFF)
+        return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0))
+                + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+    images = [png(icon_pixels(size)) for size in ICO_SIZES]
+    offset = 6 + 16 * len(images)
+    header = struct.pack('<HHH', 0, 1, len(images))
+    entries = b''
+    for size, image in zip(ICO_SIZES, images):
+        entries += struct.pack('<BBBBHHII', size % 256, size % 256, 0, 0, 1, 32, len(image), offset)
+        offset += len(image)
+    with open(path, 'wb') as f:
+        f.write(header + entries + b''.join(images))
 
 
 # =====================================================================
@@ -337,8 +529,8 @@ def draw_icon(canvas, name, color, background):
 class Tooltip:
     """A little box that appears next to a widget while the mouse is over it."""
 
-    def __init__(self, widget, text):
-        self.widget, self.text, self.tip = widget, text, None
+    def __init__(self, widget, text, theme):
+        self.widget, self.text, self.theme, self.tip = widget, text, theme, None
         widget.bind('<Enter>', self.show, add='+')
         widget.bind('<Leave>', self.hide, add='+')
 
@@ -350,8 +542,8 @@ class Tooltip:
         self.tip = tk.Toplevel(self.widget)
         self.tip.wm_overrideredirect(True)
         self.tip.wm_geometry(f'+{x}+{y}')
-        tk.Label(self.tip, text=self.text, justify='left', wraplength=300, bg='#ffffe0',
-                 relief='solid', borderwidth=1, padx=6, pady=4).pack()
+        tk.Label(self.tip, text=self.text, justify='left', wraplength=300, bg=self.theme('tip_bg'),
+                 fg=self.theme('tip_fg'), relief='solid', borderwidth=1, padx=6, pady=4).pack()
 
     def hide(self, _event=None):
         if self.tip:
@@ -371,28 +563,39 @@ class LevelMaker(tk.Tk):
         self.powers = {}
         self.path, self.dirty, self.tool = None, False, 'w'
         self.history = []                    # snapshots for undo, newest last
-        self.dark, self.previewing, self.timer = True, False, None
+        self.system_dark = system_prefers_dark()
+        self.dark, self.previewing, self.timer = self.system_dark, False, None
         self.kinds = read_power_kinds()      # [(name, description)] from level.h
         self.looks = GameLooks()
         self.preview = Preview(self.looks)
         self.rects, self.texts, self.labels = {}, {}, {}   # (cell x, cell y, square) -> canvas items
         self.shown_colors = {}               # what each square's preview color is right now
+        self.icon_images = []                # kept here so Python doesn't throw them away
+        for size in ICON_SIZES:
+            image = tk.PhotoImage(width=size, height=size)
+            image.put(' '.join('{' + ' '.join('#%02x%02x%02x' % pixel for pixel in row) + '}' for row in icon_pixels(size)))
+            self.icon_images.append(image)
+        self.iconphoto(True, *self.icon_images)   # True: popups get it too
         self.build_menu()
         self.build_toolbar()
         self.build_canvas()
         self.protocol('WM_DELETE_WINDOW', self.quit_app)
         self.apply_theme()
         self.update_title()
+        self.after(THEME_CHECK_MS, self.follow_system_theme)
 
     # ---------- Layout ----------
     def build_menu(self):
-        bar = tk.Menu(self)
-        file_menu = tk.Menu(bar, tearoff=0)
-        file_menu.add_command(label='Open...', accelerator='Ctrl+O', command=self.open_file)
-        file_menu.add_command(label='Save...', accelerator='Ctrl+S', command=self.save_file)
-        file_menu.add_command(label='Export to level.h', accelerator='Ctrl+E', command=self.export)
-        bar.add_cascade(label='File', menu=file_menu)
-        self.config(menu=bar)
+        # Drawn by tkinter instead of Windows, so it can follow dark mode
+        self.menu_bar = tk.Frame(self)
+        self.menu_bar.pack(side='top', fill='x')
+        self.file_button = tk.Menubutton(self.menu_bar, text='File', padx=10, pady=3, relief='flat')
+        self.file_button.pack(side='left')
+        self.file_menu = tk.Menu(self.file_button, tearoff=0)
+        self.file_menu.add_command(label='Open...', accelerator='Ctrl+O', command=self.open_file)
+        self.file_menu.add_command(label='Save...', accelerator='Ctrl+S', command=self.save_file)
+        self.file_menu.add_command(label='Export to level.h', accelerator='Ctrl+E', command=self.export)
+        self.file_button.config(menu=self.file_menu)
         self.bind_all('<Control-o>', lambda e: self.open_file())
         self.bind_all('<Control-s>', lambda e: self.save_file())
         self.bind_all('<Control-e>', lambda e: self.export())
@@ -407,7 +610,7 @@ class LevelMaker(tk.Tk):
             label = tk.Label(self.bar, text=char, font=FONT, width=2, relief='raised', borderwidth=2)
             label.grid(row=i // 2, column=i % 2, padx=2, pady=2)
             label.bind('<Button-1>', lambda e, c=char: self.select_tool(c))
-            Tooltip(label, tip)
+            Tooltip(label, tip, self.theme)
             self.tool_widgets[char] = label
         row = len(TILES) // 2 + 1
         buttons = [
@@ -422,7 +625,7 @@ class LevelMaker(tk.Tk):
             icon = tk.Canvas(self.bar, width=28, height=26, highlightthickness=0, relief='raised', borderwidth=2)
             icon.grid(row=r, column=column, padx=2, pady=(10 if r == row else 2, 2))
             icon.bind('<Button-1>', action)
-            Tooltip(icon, tip)
+            Tooltip(icon, tip, self.theme)
             self.icons[name] = icon
         self.tool_widgets[DELETE] = self.icons[DELETE]
 
@@ -456,12 +659,33 @@ class LevelMaker(tk.Tk):
         self.dark = not self.dark
         self.apply_theme()
 
+    def follow_system_theme(self):
+        """When the computer switches dark or light mode, switch too. (The moon/sun
+        button still works; it lasts until the computer switches again.)"""
+        now_dark = system_prefers_dark()
+        if now_dark != self.system_dark:
+            self.system_dark = self.dark = now_dark
+            self.apply_theme()
+        self.after(THEME_CHECK_MS, self.follow_system_theme)
+
     def apply_theme(self):
-        self.bar.config(bg=self.theme('bar'))
+        bar, text, hover = self.theme('bar'), self.theme('text'), self.theme('button')
+        self.menu_bar.config(bg=bar)
+        self.file_button.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
+        self.file_menu.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
+        self.bar.config(bg=bar)
         self.status.config(bg=self.theme('status_bg'), fg=self.theme('status_fg'))
         self.canvas.config(bg=self.theme('canvas'))
+        style = ttk.Style(self)              # the power-up dropdown
+        style.theme_use('clam')              # a ttk theme that allows custom colors
+        style.configure('TCombobox', background=hover, foreground=text, arrowcolor=text, fieldbackground=self.theme('field'))
+        style.map('TCombobox', fieldbackground=[('readonly', self.theme('field'))], foreground=[('readonly', text)],
+                  selectbackground=[('readonly', self.theme('field'))], selectforeground=[('readonly', text)])
+        self.option_add('*TCombobox*Listbox.background', self.theme('field'))
+        self.option_add('*TCombobox*Listbox.foreground', text)
         self.style_toolbar()
         self.redraw()
+        match_title_bar(self, self.dark)
 
     def style_toolbar(self):
         for tool, widget in self.tool_widgets.items():
@@ -653,17 +877,18 @@ class LevelMaker(tk.Tk):
             return
         names = [name for name, _ in self.kinds]
         about = dict(self.kinds)
-        win = tk.Toplevel(self)
+        bg, text = self.theme('bar'), self.theme('text')
+        win = tk.Toplevel(self, bg=bg)
         win.title('Power-up')
         win.transient(self)
         win.resizable(False, False)
         win.geometry(f'+{event.x_root + 12}+{event.y_root + 12}')
         tk.Label(win, text=f'Which power-up does the 9 at cell ({cx}, {cy}), square ({i % SIZE}, {i // SIZE}) give?',
-                 padx=10, pady=8).pack()
+                 padx=10, pady=8, bg=bg, fg=text).pack()
         choice = ttk.Combobox(win, values=names, state='readonly', width=24)
         choice.set(self.powers.get((cx, cy, i), names[0]))
         choice.pack(padx=10)
-        description = tk.Label(win, text=about[choice.get()], wraplength=320, fg='#555555', padx=10, pady=6)
+        description = tk.Label(win, text=about[choice.get()], wraplength=320, fg=self.theme('dim_text'), bg=bg, padx=10, pady=6)
         description.pack()
         choice.bind('<<ComboboxSelected>>', lambda e: description.config(text=about[choice.get()]))
 
@@ -680,12 +905,14 @@ class LevelMaker(tk.Tk):
             self.update_label(cx, cy, i)
             self.mark_dirty()
 
-        buttons = tk.Frame(win, pady=8)
+        buttons = tk.Frame(win, pady=8, bg=bg)
         buttons.pack()
-        tk.Button(buttons, text='OK', width=8, command=place).pack(side='left', padx=4)
-        tk.Button(buttons, text='Cancel', width=8, command=win.destroy).pack(side='left', padx=4)
+        look = dict(width=8, bg=self.theme('button'), fg=text, activebackground=self.theme('selected'), activeforeground=text)
+        tk.Button(buttons, text='OK', command=place, **look).pack(side='left', padx=4)
+        tk.Button(buttons, text='Cancel', command=win.destroy, **look).pack(side='left', padx=4)
         win.bind('<Return>', lambda e: place())
         win.bind('<Escape>', lambda e: win.destroy())
+        match_title_bar(win, self.dark)
         win.grab_set()                      # the level waits until you choose
 
     def ask_delete_cell(self, cx, cy):
@@ -738,7 +965,7 @@ class LevelMaker(tk.Tk):
 
     def update_title(self):
         name = os.path.basename(self.path) if self.path else 'new level'
-        self.title(f'LevelMaker - {name}' + (' *' if self.dirty else ''))
+        self.title(f'Gambeson Level Maker - {name}' + (' *' if self.dirty else ''))
 
     def okay_to_lose_changes(self):
         if not self.dirty:
@@ -797,4 +1024,7 @@ class LevelMaker(tk.Tk):
 
 
 if __name__ == '__main__':
-    LevelMaker().mainloop()
+    if len(sys.argv) == 3 and sys.argv[1] == '--make-icon':   # used by build_exe.bat
+        write_ico(sys.argv[2])
+    else:
+        LevelMaker().mainloop()

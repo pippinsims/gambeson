@@ -7,7 +7,8 @@ const char WEB_PAGE[] = R"PAGE(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pixel Game</title>
+<title>Gambeson</title>
+<link rel="icon" id="tab-icon" href="data:,">
 <style>
   body { background: #111; color: #999; font-family: sans-serif; text-align: center; margin: 0; padding: 24px; }
   canvas { width: min(90vw, 450px); height: min(90vw, 450px); background: #000; border-radius: 12px; }
@@ -58,12 +59,22 @@ function connect() {
     const type = String.fromCharCode(msg.getUint8(0));
     if (type === 'F') drawScreen(msg);
     else if (type === 'S') setSound(msg.getInt16(1));
-    else if (type === 'C') noiseRateUs = msg.getUint16(1);
+    else if (type === 'C') setup(msg);
     else if (type === 'X') {
       statusLine.textContent = 'The game is full.';
       socket.onclose = null;
     }
   };
+}
+
+// The device's settings from pixel_config.h, sent when the page connects
+function setup(msg) {
+  noiseRateUs = msg.getUint16(1);
+  if (msg.byteLength < 13) return;
+  emerald = [msg.getUint8(3), msg.getUint8(4), msg.getUint8(5)];
+  glintColor = [msg.getUint8(6), msg.getUint8(7), msg.getUint8(8)];
+  glintEveryMs = msg.getUint16(9);
+  glintStepMs = msg.getUint16(11);
 }
 
 function sendButton(button, down) {
@@ -84,6 +95,56 @@ function drawScreen(msg) {
     screen2d.beginPath();
     screen2d.arc((i % 9 + 0.5) * SQUARE, (Math.floor(i / 9) + 0.5) * SQUARE, SQUARE * 0.4, 0, Math.PI * 2);
     screen2d.fill();
+  }
+}
+
+// ---------- Tab icon: an emerald G, with the walls' glint sweeping through it ----------
+// Like the game, it's split into a 9x9 grid, and the glint lights one diagonal
+// of it at a time, from the bottom-right corner to the top-left.
+// (These match pixel_config.h until the device sends its own values.)
+let emerald = [0, 45, 10], glintColor = [35, 100, 50], glintEveryMs = 3000, glintStepMs = 50;
+const ICON = 64;
+const iconCanvas = document.createElement('canvas');
+iconCanvas.width = iconCanvas.height = ICON;
+let glintDiagonal = -1;                       // -1 = no glint right now
+
+function shown(rgb) {
+  return `rgb(${glow(rgb[0])}, ${glow(rgb[1])}, ${glow(rgb[2])})`;
+}
+
+function drawTabIcon() {
+  const g = iconCanvas.getContext('2d');
+  g.globalCompositeOperation = 'source-over';
+  g.clearRect(0, 0, ICON, ICON);              // transparent background
+  g.fillStyle = '#fff';
+  g.font = `bold ${ICON}px Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText('G', ICON / 2, ICON / 2 + ICON * 0.05);
+  g.globalCompositeOperation = 'source-in';   // color only the G
+  g.fillStyle = shown(emerald);
+  g.fillRect(0, 0, ICON, ICON);
+  if (glintDiagonal >= 0) {
+    g.globalCompositeOperation = 'source-atop';   // the glint, also only on the G
+    g.fillStyle = shown(glintColor);
+    const square = ICON / 9;
+    for (let x = 0; x < 9; x++) {
+      const y = glintDiagonal - x;
+      if (y >= 0 && y < 9) g.fillRect(x * square, y * square, square, square);
+    }
+  }
+  document.getElementById('tab-icon').href = iconCanvas.toDataURL('image/png');
+}
+
+// Waits GLINT_EVERY_MS, then sweeps one diagonal every GLINT_STEP_MS, like emerald walls
+function glintStep() {
+  drawTabIcon();
+  if (glintDiagonal >= 0) {
+    glintDiagonal--;
+    setTimeout(glintStep, glintStepMs);
+  } else {
+    glintDiagonal = 16;                       // the bottom-right corner: 8 + 8
+    setTimeout(glintStep, glintEveryMs);
   }
 }
 
@@ -175,6 +236,7 @@ function setSound(sound) {
 }
 
 connect();
+glintStep();
 </script>
 </body>
 </html>

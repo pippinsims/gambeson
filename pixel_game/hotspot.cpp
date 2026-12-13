@@ -1,7 +1,9 @@
 // The WiFi hotspot: each browser that opens the page becomes a player.
 //
 // Messages to a browser start with one letter:
-//   'C' + 2 bytes          sent once at the start: NOISE_RATE_US, so static sounds the same
+//   'C' + 12 bytes         sent once at the start, so the page matches pixel_config.h:
+//                          NOISE_RATE_US (2), COLOR_EMERALD (r, g, b), COLOR_GLINT (r, g, b),
+//                          GLINT_EVERY_MS (2), GLINT_STEP_MS (2)
 //   'F' + 81 x (r, g, b)   a new screen, row by row, top-left first
 //   'S' + 2 bytes          the buzzer: 0 = off, -1 = static, otherwise a tone in Hz
 //   'X'                    the game is full
@@ -29,8 +31,13 @@ static void onConnected(int s) {
     webClose(s);
     return;
   }
-  const uint8_t setup[3] = {'C', NOISE_RATE_US >> 8, NOISE_RATE_US & 0xFF};
-  webSend(s, setup, 3);
+  const uint8_t setup[13] = {
+    'C', NOISE_RATE_US >> 8, NOISE_RATE_US & 0xFF,
+    (uint8_t)(COLOR_EMERALD >> 16), (uint8_t)(COLOR_EMERALD >> 8), (uint8_t)COLOR_EMERALD,
+    (uint8_t)(COLOR_GLINT >> 16), (uint8_t)(COLOR_GLINT >> 8), (uint8_t)COLOR_GLINT,
+    (uint8_t)(GLINT_EVERY_MS >> 8), (uint8_t)GLINT_EVERY_MS, (uint8_t)(GLINT_STEP_MS >> 8), (uint8_t)GLINT_STEP_MS,
+  };
+  webSend(s, setup, sizeof(setup));
   sentSound[s] = 0;
   sentFrame[s][0] = 0;                    // nothing sent yet
 }
@@ -47,8 +54,10 @@ static void onMessage(int s, const uint8_t* data, int len) {
 void hotspotSetup() {
   for (int s = 0; s < MAX_SOCKETS; s++) socketPlayer[s] = -1;
   WiFi.softAP(HOTSPOT_NAME, HOTSPOT_PASSWORD, 1, 0, MAX_BROWSERS);
+#ifndef GAMBESON_SIMULATOR                 // the simulator (PlayOnComputer) prints its own address
   Serial.printf("Join the WiFi \"%s\" (password \"%s\") and open http://%s\n",
                 HOTSPOT_NAME, HOTSPOT_PASSWORD, WiFi.softAPIP().toString().c_str());
+#endif
   webBegin(WEB_PAGE, {onConnected, onDisconnected, onMessage});
 }
 

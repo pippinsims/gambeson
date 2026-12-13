@@ -31,8 +31,7 @@ const char* const SWORD_ICON[HEIGHT] = {
   ".........",
 };
 
-const int MAX_MOVERS = 32;
-const int MAX_SHOTS  = 48;
+const int MAX_SHOTS  = 128;           // projectiles flying at once, across every room
 
 // =====================================================================
 // Types
@@ -95,7 +94,8 @@ struct Player {
   int cell, x, y, faceX, faceY;
   int hp, maxHp, keys;
   Upgrades up;
-  int lastScore;                     // '9's + '8's they had when they last died
+  int deaths;                        // since they joined
+  int lastScore;                     // their score just before they last died (see score())
   bool shielded, bArmed;             // bArmed: B is being held
   bool ghost;
   int ghostX, ghostY, ghostMoves;
@@ -118,10 +118,11 @@ char tiles[NUM_CELLS][CELL_SIZE];             // live copy of LEVEL: doors open,
 char pickups[NUM_CELLS][CELL_SIZE];           // '9's and '8's, kept apart from tiles: the floor under them
                                               // is just floor, and each player sees only the ones they haven't taken
 int8_t enemyHp[NUM_CELLS][CELL_SIZE];
+uint8_t keyCount[NUM_CELLS][CELL_SIZE];       // how many keys are in each 'd' pile (map keys are piles of 1)
 unsigned long lastAct[NUM_CELLS][CELL_SIZE];  // when each enemy last shot or stepped
 bool roomAwake[NUM_CELLS];                    // a room only runs while a player is in it
 
-Mover movers[MAX_MOVERS];
+Mover movers[NUM_MOVERS > 0 ? NUM_MOVERS : 1];   // sized to the level (see countMovers() in level.h)
 int numMovers = 0;
 Shot shots[MAX_SHOTS];
 Player players[MAX_PLAYERS];
@@ -182,6 +183,8 @@ void placePlayer(Player& p, int cell, int x, int y);
 void stepOn(Player& p);
 void hurtPlayer(Player& p, int damage);
 void killPlayer(Player& p);
+void dropKeys(Player& p);
+int score(const Player& p);
 // Ghost
 void startGhost(Player& p);
 void endGhost(Player& p, bool teleport);
@@ -294,6 +297,7 @@ int addPlayer() {
 
 void removePlayer(int id) {
   if (id < 0 || id >= MAX_PLAYERS || !players[id].inUse) return;
+  if (inWorld(players[id])) dropKeys(players[id]);   // so their keys aren't lost to everyone
   players[id].inUse = false;
   for (Shot& s : shots) {                 // the next player to get this id shouldn't inherit these
     if (s.byPlayer == id) s.byPlayer = -1;
@@ -333,7 +337,7 @@ namespace {
 
 // =====================================================================
 // Power-ups: what each kind of '9' does. Which '9' gives which one is set
-// in LevelMaker, and stored in the POWER_UPS list in level.h.
+// in Gambeson Level Maker, and stored in the POWER_UPS list in level.h.
 // =====================================================================
 void collectPowerup(Player& p) {
   const PowerUpSpot* spot = powerUpAt(p.cell, p.x, p.y);
@@ -393,7 +397,7 @@ void resetWorld() {
         startCell = c; startX = x; startY = y;
         t = T_EMPTY;
       }
-      if (isMover(t) && numMovers < MAX_MOVERS) {
+      if (isMover(t)) {
         bool horizontal = (t == T_MOVER_X || t == T_PHASER_X);
         bool phases = (t == T_PHASER_X || t == T_PHASER_Y);
         int dx = horizontal ? 1 : 0, dy = horizontal ? 0 : -1;
@@ -404,6 +408,7 @@ void resetWorld() {
       if (isPickup(t)) t = T_EMPTY;
       tiles[c][i] = t;
       enemyHp[c][i] = hasHealth(t) ? ENEMY_HP : 0;
+      keyCount[c][i] = (t == T_KEY) ? 1 : 0;
     }
   }
   clearShots(-1);
@@ -761,8 +766,9 @@ void stepOn(Player& p) {
     }
     t = T_EMPTY;
     PLAY_IN(p.cell, SND_DOOR);
-  } else if (t == T_KEY) {
-    p.keys++;
+  } else if (t == T_KEY) {                 // a pile: take every key in it
+    p.keys += keyCount[p.cell][p.y * WIDTH + p.x];
+    keyCount[p.cell][p.y * WIDTH + p.x] = 0;
     t = T_EMPTY;
     PLAY(p, SND_PICKUP);
   }
@@ -789,14 +795,37 @@ void hurtPlayer(Player& p, int damage) {
   else PLAY(p, SND_HURT);
 }
 
-// You lose everything you picked up, and go to the death screen to respawn
+// You drop your keys, lose everything you picked up, and go to the death screen to respawn
 void killPlayer(Player& p) {
-  p.lastScore = p.up.nines + p.up.swords;
+  p.lastScore = score(p);
+  p.deaths++;
+  dropKeys(p);
   resetPlayer(p);
   PLAY(p, SND_DIE);
   showText(p, "MOVE", false);
   p.screen.mode = SCR_DEAD;
   resetIfEmpty();
+}
+
+// Leaves all your keys in one pile where you are, or on the nearest open
+// floor if you're standing on something (like fire)
+void dropKeys(Player& p) {
+  if (p.keys <= 0) return;
+  for (int dist = 0; dist < WIDTH + HEIGHT; dist++) {
+    for (int i = 0; i < CELL_SIZE; i++) {
+      int x = i % WIDTH, y = i / WIDTH;
+      if (abs(x - p.x) + abs(y - p.y) != dist || tiles[p.cell][i] != T_EMPTY) continue;
+      tiles[p.cell][i] = T_KEY;
+      keyCount[p.cell][i] = p.keys;
+      p.keys = 0;
+      return;
+    }
+  }
+}
+
+// The scoreboard's number: '9's and '8's you're holding, minus your deaths
+int score(const Player& p) {
+  return p.up.nines + p.up.swords - p.deaths;
 }
 
 // =====================================================================
@@ -1428,29 +1457,33 @@ void drawScreen(const Player* viewer, const Screen& s, uint32_t out[CELL_SIZE]) 
   }
 }
 
-// The death screen when others are playing: one row per score ('9's + '8's),
-// highest at the top, with tied players side by side. Each player is a dot in
-// their color. You're placed by what you had before you died.
+// The death screen when others are playing: one row per score ('9's and '8's
+// minus deaths, see score()), highest at the top, with tied players side by
+// side. Each player is a dot in their color. You're placed by your score just
+// before you died.
 void drawScores(const Player& viewer, uint32_t out[CELL_SIZE]) {
-  int score[MAX_PLAYERS];
+  int scores[MAX_PLAYERS];
   for (int i = 0; i < MAX_PLAYERS; i++) {
     const Player& p = players[i];
-    if (!p.inUse) score[i] = -1;
-    else if (&p == &viewer) score[i] = p.lastScore;
-    else score[i] = p.up.nines + p.up.swords;
+    scores[i] = (&p == &viewer) ? p.lastScore : score(p);
   }
-  int above = 1 << 30;                    // the score of the row above
+  bool placed[MAX_PLAYERS] = {};          // already given a row
   for (int row = 0; row < 5; row++) {
-    int best = -1;                        // the highest score below the row above
+    int best = 0;
+    bool any = false;                     // the highest score among players not placed yet
     for (int i = 0; i < MAX_PLAYERS; i++) {
-      if (score[i] < above && score[i] > best) best = score[i];
+      if (players[i].inUse && !placed[i] && (!any || scores[i] > best)) {
+        best = scores[i];
+        any = true;
+      }
     }
-    if (best < 0) return;
+    if (!any) return;
     int col = 0;
-    for (int i = 0; i < MAX_PLAYERS && col < 5; i++) {
-      if (score[i] == best) out[(row * 2) * WIDTH + (col++) * 2] = PLAYER_COLORS[i];
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+      if (!players[i].inUse || placed[i] || scores[i] != best) continue;
+      placed[i] = true;
+      if (col < 5) out[(row * 2) * WIDTH + (col++) * 2] = PLAYER_COLORS[i];
     }
-    above = best;
   }
 }
 
