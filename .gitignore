@@ -1,0 +1,4 @@
+levelmaker/build/
+*.spec
+/levels/
+*.exe

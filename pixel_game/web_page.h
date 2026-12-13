@@ -1,0 +1,160 @@
+// The page every browser gets from the device: the 9x9 screen, the keyboard
+// controls, and the sound. hotspot.cpp describes the messages it trades.
+#pragma once
+
+const char WEB_PAGE[] = R"PAGE(<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Game</title>
+<style>
+  body { background: #111; color: #999; font-family: sans-serif; text-align: center; margin: 0; padding: 24px; }
+  canvas { width: min(90vw, 450px); height: min(90vw, 450px); background: #000; border-radius: 12px; }
+  p { margin: 12px; }
+</style>
+</head>
+<body>
+<canvas id="screen" width="450" height="450"></canvas>
+<p id="status">Connecting...</p>
+<p>W A S D to move &middot; J = A &middot; K = B &middot; click the page to turn on sound</p>
+<script>
+// Keys, in the device's button order: UP, DOWN, LEFT, RIGHT, A, B
+const BUTTONS = { w: 0, s: 1, a: 2, d: 3, j: 4, k: 5 };
+const GLOW = 0.3;       // LEDs look brighter than their numbers. Lower = brighter screen.
+const VOLUME = 0.08;
+
+const canvas = document.getElementById('screen');
+const screen2d = canvas.getContext('2d');
+const statusLine = document.getElementById('status');
+const SQUARE = canvas.width / 9;
+const held = {};
+let socket = null;
+
+// ---------- Connection ----------
+function connect() {
+  socket = new WebSocket('ws://' + location.host + '/ws');
+  socket.binaryType = 'arraybuffer';
+  socket.onopen = () => { statusLine.textContent = 'Connected. Press a key to start.'; };
+  socket.onclose = () => {
+    statusLine.textContent = 'Disconnected. Reconnecting...';
+    setSound(0);
+    setTimeout(connect, 2000);
+  };
+  socket.onmessage = (event) => {
+    const msg = new DataView(event.data);
+    const type = String.fromCharCode(msg.getUint8(0));
+    if (type === 'F') drawScreen(msg);
+    else if (type === 'S') setSound(msg.getInt16(1));
+    else if (type === 'C') noiseRateUs = msg.getUint16(1);
+    else if (type === 'X') {
+      statusLine.textContent = 'The game is full.';
+      socket.onclose = null;
+    }
+  };
+}
+
+function sendButton(button, down) {
+  if (socket && socket.readyState === WebSocket.OPEN) socket.send(new Uint8Array([button, down ? 1 : 0]));
+}
+
+// ---------- Screen ----------
+function glow(value) {
+  return Math.round(255 * Math.pow(value / 255, GLOW));
+}
+
+function drawScreen(msg) {
+  screen2d.fillStyle = '#000';
+  screen2d.fillRect(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < 81; i++) {
+    const r = msg.getUint8(1 + i * 3), g = msg.getUint8(2 + i * 3), b = msg.getUint8(3 + i * 3);
+    screen2d.fillStyle = (r || g || b) ? `rgb(${glow(r)}, ${glow(g)}, ${glow(b)})` : '#161616';
+    screen2d.beginPath();
+    screen2d.arc((i % 9 + 0.5) * SQUARE, (Math.floor(i / 9) + 0.5) * SQUARE, SQUARE * 0.4, 0, Math.PI * 2);
+    screen2d.fill();
+  }
+}
+
+// ---------- Keyboard ----------
+// Holding a key makes the browser repeat it. Only real presses and releases are sent.
+document.addEventListener('keydown', (event) => {
+  const button = BUTTONS[event.key.toLowerCase()];
+  if (button === undefined) return;
+  event.preventDefault();
+  startSound();
+  if (event.repeat || held[button]) return;
+  held[button] = true;
+  sendButton(button, true);
+});
+
+document.addEventListener('keyup', (event) => {
+  const button = BUTTONS[event.key.toLowerCase()];
+  if (button === undefined || !held[button]) return;
+  event.preventDefault();
+  held[button] = false;
+  sendButton(button, false);
+});
+
+// Switching away from the tab would swallow the key releases, so let go of everything
+window.addEventListener('blur', () => {
+  for (const button in held) {
+    if (held[button]) sendButton(Number(button), false);
+    held[button] = false;
+  }
+});
+
+// ---------- Sound: a square wave for tones, held random noise for static ----------
+let audio = null, tone, toneVolume, noiseVolume;
+let noiseRateUs = 2000, wantedSound = 0;
+
+// Browsers only allow sound after you've clicked or pressed something
+function startSound() {
+  if (audio) return;
+  audio = new AudioContext();
+  tone = audio.createOscillator();
+  tone.type = 'square';
+  toneVolume = audio.createGain();
+  toneVolume.gain.value = 0;
+  tone.connect(toneVolume).connect(audio.destination);
+  tone.start();
+
+  const noise = audio.createBufferSource();
+  noise.buffer = makeNoise();
+  noise.loop = true;
+  noiseVolume = audio.createGain();
+  noiseVolume.gain.value = 0;
+  noise.connect(noiseVolume).connect(audio.destination);
+  noise.start();
+  setSound(wantedSound);
+}
+document.addEventListener('pointerdown', startSound);
+
+// One second of static that changes every noiseRateUs, like the device's buzzer
+function makeNoise() {
+  const rate = audio.sampleRate;
+  const buffer = audio.createBuffer(1, rate, rate);
+  const data = buffer.getChannelData(0);
+  const hold = Math.max(1, Math.round(noiseRateUs * rate / 1e6));
+  let level = 1;
+  for (let i = 0; i < data.length; i++) {
+    if (i % hold === 0) level = Math.random() < 0.5 ? -1 : 1;
+    data[i] = level;
+  }
+  return buffer;
+}
+
+// 0 = silent, -1 = static, otherwise a tone in Hz
+function setSound(sound) {
+  wantedSound = sound;
+  if (!audio) return;
+  const now = audio.currentTime;
+  if (sound > 0) tone.frequency.setValueAtTime(sound, now);
+  toneVolume.gain.setValueAtTime(sound > 0 ? VOLUME : 0, now);
+  noiseVolume.gain.setValueAtTime(sound === -1 ? VOLUME : 0, now);
+}
+
+connect();
+</script>
+</body>
+</html>
+)PAGE";
