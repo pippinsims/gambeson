@@ -1,0 +1,11 @@
+C:\Users\kuhns\Documents\repos\gambeson\simulator\runtime.cpp:11:11: warning: 'NOMINMAX' redefined
+   11 |   #define NOMINMAX
+      |           ^~~~~~~~
+In file included from C:/Users/kuhns/Documents/repos/gambeson/w64devkit/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/x86_64-w64-mingw32/bits/c++config.h:733,
+                 from C:/Users/kuhns/Documents/repos/gambeson/w64devkit/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/cstdlib:46,
+                 from C:/Users/kuhns/Documents/repos/gambeson/w64devkit/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/stdlib.h:36,
+                 from C:\Users\kuhns\Documents\repos\gambeson\simulator\esp32/Arduino.h:4,
+                 from C:\Users\kuhns\Documents\repos\gambeson\simulator\runtime.cpp:4:
+C:/Users/kuhns/Documents/repos/gambeson/w64devkit/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/x86_64-w64-mingw32/bits/os_defines.h:45:9: note: this is the location of the previous definition
+   45 | #define NOMINMAX 1
+      |         ^~~~~~~~

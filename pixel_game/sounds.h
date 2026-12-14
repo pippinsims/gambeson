@@ -10,6 +10,7 @@ const Note SND_EDGE[]       = { {200, 60} };
 const Note SND_A[]          = { {880, 90} };
 const Note SND_SHOOT[]      = { {NOISE, 60} };
 const Note SND_CHARGE[]     = { {400, 50} };
+const Note SND_BLOCK[]      = { {1200, 25}, {700, 35} };
 const Note SND_SHIELD[]     = { {NOISE, 200} };
 const Note SND_DOOR[]       = { {660, 60}, {880, 60}, {1320, 120} };
 const Note SND_PICKUP[]     = { {1320, 50}, {1760, 50}, {2640, 90} };

@@ -20,9 +20,12 @@ The color preview (the eye button) reads its colors from the sketch: the RGB(...
 values and timings in pixel_game/pixel_config.h, which block uses which color in
 TILE_LOOKS in pixel_game/level.h, and the browser's GLOW in pixel_game/web_page.h.
 """
+import glob
+import json
 import os
 import random
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -38,6 +41,7 @@ CELL_PX = SIZE * SQUARE
 STEP = CELL_PX + GAP
 EMPTY = 'n'
 DELETE = 'delete'        # the delete tool (not a map character)
+TEST = 'test'            # the test tool (not a map character)
 UNDO_STEPS = 10
 PREVIEW_MS = 40          # how often the color preview animates
 THEME_CHECK_MS = 2000    # how often to check whether the computer switched between dark and light mode
@@ -51,11 +55,21 @@ TILES = [
     ('w', 'Wall. Emerald green, with a shimmer and a glint.'),
     ('s', 'Secret wall. Looks like a wall, but breaks when you melee it.'),
     ('z', 'Laser wall. An emerald wall that keeps firing in every open direction.'),
-    ('Z', 'Waiting laser wall. Like z, but only fires when a player lines up with it.'),
+    ('Z', 'Waiting laser wall. Like z, but only fires when a player lines up with it, in plain sight.'),
     ('f', 'Fire. Flickering orange. Kills you on touch.'),
-    ('e', 'Red enemy. Shoots at every player lined up with it. 3 health.'),
+    ('e', 'Red enemy. Shoots at every player lined up with it, in plain sight (walls, enemies, and shields block its view; fire doesn\'t). 3 health.'),
     ('E', 'Chaser. Red, like other enemies. Walks toward the closest player and hits them up close. 3 health.'),
     ('h', 'Silver enemy. Fires fast when it has a clear shot, and sees ghosts. Only its own shot, reflected back, kills it.'),
+    ('p', 'Pink enemy. Doesn\'t move: every so often it spreads onto 0 to 3 open squares next to it (never the room\'s '
+          'border). Spreading onto you hurts you instead. 3 health. Moving walls destroy it.'),
+    ('b', 'Hunter. Pale gold. Wakes when a player comes into its room, then hunts the nearest player through '
+          'every room, forever, and its room stays active around it. Far off, it lines up 4 squares away and shoots; close, it '
+          'charges at bullet speed and sweeps the four squares around it, and it swings at any shield holding it off. Your '
+          'shield can push it into the next room. Its sweep kills every enemy it touches, and it sweeps to clear '
+          'e, E, h, H, and p out of its way. It dodges your shots when it can, and bounces 1 in 10 of the ones it can\'t '
+          'back at you. It plans a real route through the rooms\' entrances, and never gets crushed by moving walls. 7 health.'),
+    ('H', 'Shield enemy. Red: walks like E and shoots like e. When a player attacks, its silver shield goes up for a while: '
+          'then it can\'t move, shoots like h, and only reflected shots hurt it. It never sees players in ghost mode.'),
     ('d', 'Key. Blinking orange. Each one opens one key door.'),
     ('D', 'Key door. Solid orange. Walk into it with a key to open it and go through.'),
     ('9', 'Power-up. Blinking pink. When you place one, you pick which power-up it gives. '
@@ -97,6 +111,9 @@ LEVEL_H = os.path.join(SKETCH, 'level.h')
 FONT_H = os.path.join(SKETCH, 'font.h')
 CONFIG_H = os.path.join(SKETCH, 'pixel_config.h')
 WEB_PAGE_H = os.path.join(SKETCH, 'web_page.h')
+SIMULATOR = os.path.join(PARENT, 'simulator')
+TEST_BUILD = os.path.join(SIMULATOR, 'test_build')   # a copy of the sketch with the test level in it
+CALIBRATION = os.path.join(PARENT, 'levelmaker', 'memory.json')   # saved by the meter's Calibrate button
 START_MARK = '// LEVELMAKER START'
 END_MARK = '// LEVELMAKER END'
 
@@ -497,19 +514,220 @@ def write_ico(path):
 
 
 # =====================================================================
+# The memory meter: how much of the ESP32's RAM and storage the level uses
+# =====================================================================
+# All of the program's variables (the ESP32's own included) must fit in one region
+# of RAM: 0x2c200 bytes, minus 0xdb5c held for Bluetooth (ESP-IDF's esp32 memory.ld).
+RAM_START = 0x3FFB0000 + 0xdb5c              # where that region starts
+RAM_LIMIT = 0x2c200 - 0xdb5c                 # 124,580 bytes
+BUILD_CHECK_MS = 3000                        # how often to look for a new Arduino build
+STORAGE_LIMIT = 1310720                      # the default partition scheme's app space
+MAX_PICKUPS = 255                            # see the static_assert in level.h
+# What things cost, measured from compiled builds (rounded up a little, to be safe).
+# Every other block is free: it just changes a character in a room already paid for.
+COSTS = {
+    'room':  {'ram': 265, 'storage': 93},    # tiles, pickupId, enemyHp, and timers (+ the map, in storage)
+    'mover': {'ram': 44, 'storage': 0},      # a Mover
+    'nine':  {'ram': 18, 'storage': 20},     # its number, where it came from, every player's two ticks,
+    'eight': {'ram': 18, 'storage': 0},      # and a bit in every pile (+ a POWER_UPS line, for 9s)
+    'hunter': {'ram': 400, 'storage': 0},    # a Hunter, and a spare set of enemy timers for the room it keeps awake
+    'entrance': {'ram': 20, 'storage': 0},   # an Entrance, and b's route-planning notes for it
+}
+# Before calibrating: the ESP32's WiFi and system code, plus the game's fixed variables
+ESTIMATE = {'ram_base': 57500, 'storage_base': 1000000, 'storage_limit': STORAGE_LIMIT, 'calibrated': False, 'build_time': 0}
+
+
+def count_entrances(cells):
+    """Squares on the shared edge of two neighbouring rooms, with nothing permanent in the way on either side:
+    'b' plans its routes through these (the same count as countEntrances() in level.h)."""
+    passable = lambda t: t not in 'wzZf'
+    edge = lambda side, k: (k, k * SIZE + SIZE - 1, (SIZE - 1) * SIZE + k, k * SIZE)[side]
+    sides = ((0, -1), (1, 0), (0, 1), (-1, 0))
+    n = 0
+    for (cx, cy), room in cells.items():
+        for side, (dx, dy) in enumerate(sides):
+            other = cells.get((cx + dx, cy + dy))
+            if other:
+                n += sum(1 for k in range(SIZE) if passable(room[edge(side, k)]) and passable(other[edge((side + 2) % 4, k)]))
+    return n
+
+
+def level_counts(cells):
+    """How many of each costly thing the level has."""
+    squares = [c for room in cells.values() for c in room]
+    return {'room': len(cells), 'mover': sum(squares.count(c) for c in 'xyXY'),
+            'nine': squares.count('9'), 'eight': squares.count('8'), 'hunter': squares.count('b'),
+            'entrance': count_entrances(cells)}
+
+
+def level_usage(counts):
+    """(RAM, storage) the level itself needs, on top of the fixed amount."""
+    return tuple(sum(COSTS[thing][kind] * n for thing, n in counts.items()) for kind in ('ram', 'storage'))
+
+
+def read_header_level(header=None):
+    """The level that's in level.h right now (the one Arduino compiled), as cells."""
+    text = read_file(header or LEVEL_H)
+    start, end = text.find(START_MARK), text.find(END_MARK)
+    if start < 0 or end < start:
+        raise ValueError('level.h has no LEVELMAKER markers')
+    cells = {}
+    for x, y, rows in re.findall(r'\{(-?\d+), (-?\d+),\s*((?:"[^"]*"\s*)+)\}', text[start:end]):
+        cells[(int(x), int(y))] = list(''.join(re.findall(r'"([^"]*)"', rows)))
+    if not cells:
+        raise ValueError('level.h has no rooms')
+    return cells
+
+
+def parse_arduino_output(text):
+    """The two numbers Arduino prints after compiling: (sketch bytes, storage maximum, global variable bytes)."""
+    number = lambda pattern: re.search(pattern, text.replace(',', ''))
+    sketch = number(r'Sketch uses (\d+) bytes.*?Maximum is (\d+) bytes')
+    globals_ = number(r'Global variables use (\d+) bytes')
+    if not sketch or not globals_:
+        raise ValueError('Paste the lines that start "Sketch uses" and "Global variables use".')
+    return int(sketch.group(1)), int(sketch.group(2)), int(globals_.group(1))
+
+
+def calibrate(text, header=None):
+    """Works out the fixed amounts from Arduino's numbers and the level they were for."""
+    sketch, storage_limit, globals_ = parse_arduino_output(text)
+    ram, storage = level_usage(level_counts(read_header_level(header)))
+    return {'ram_base': globals_ - ram, 'storage_base': sketch - storage, 'storage_limit': storage_limit,
+            'calibrated': True, 'build_time': 0}
+
+
+# ---------- Calibrating by itself, from Arduino's build files ----------
+def arduino_builds_folder():
+    """Where Arduino IDE 2 keeps its builds (the folder in its compile messages)."""
+    if sys.platform == 'win32':
+        return os.path.join(os.environ.get('LOCALAPPDATA', ''), 'arduino', 'sketches')
+    if sys.platform == 'darwin':
+        return os.path.expanduser('~/Library/Caches/arduino/sketches')
+    return os.path.expanduser('~/.cache/arduino/sketches')
+
+
+def latest_build(folder=None):
+    """Arduino's newest build of this sketch: its .elf file, or None. A build counts if its
+    copy of the sketch (in its 'sketch' folder) has this game's level.h."""
+    builds = []
+    for elf in glob.glob(os.path.join(folder or arduino_builds_folder(), '*', '*.ino.elf')):
+        if START_MARK in read_file(os.path.join(os.path.dirname(elf), 'sketch', 'level.h')):
+            builds.append(elf)
+    return max(builds, key=os.path.getmtime) if builds else None
+
+
+def elf_ram_used(path):
+    """How full the RAM region is in a compiled ESP32 program: every section of memory the
+    program reserves (SHF_ALLOC) that lives in that region, added up."""
+    with open(path, 'rb') as f:
+        header = f.read(52)
+        if header[:4] != b'\x7fELF' or header[4] != 1 or header[5] != 1:
+            raise ValueError('not a 32-bit ESP32 program')
+        section_table, = struct.unpack_from('<I', header, 0x20)
+        entry_size, count = struct.unpack_from('<HH', header, 0x2E)
+        used = 0
+        for k in range(count):
+            f.seek(section_table + k * entry_size)
+            _, _, flags, address, _, size = struct.unpack('<IIIIII', f.read(24))
+            if flags & 0x2 and RAM_START <= address < RAM_START + RAM_LIMIT:
+                used += size
+    return used
+
+
+def partition_app_size(path):
+    """The app's space from Arduino's partitions.csv (the first 'app' row), or None."""
+    for line in read_file(path).splitlines():
+        cells = [cell.strip() for cell in line.split('#')[0].split(',')]
+        if len(cells) >= 5 and cells[1] == 'app':
+            size = cells[4].upper()
+            scale = 1024 * 1024 if size.endswith('M') else 1024 if size.endswith('K') else 1
+            return int(size.rstrip('MK'), 0) * scale
+    return None
+
+
+def calibrate_from_build(elf):
+    """The fixed amounts, from a build: what it measured, minus what its own level costs."""
+    folder = os.path.dirname(elf)
+    ram, storage = level_usage(level_counts(read_header_level(os.path.join(folder, 'sketch', 'level.h'))))
+    program = elf[:-len('.elf')] + '.bin'
+    storage_used = os.path.getsize(program) if os.path.exists(program) else storage + ESTIMATE['storage_base']
+    return {'ram_base': elf_ram_used(elf) - ram, 'storage_base': storage_used - storage,
+            'storage_limit': partition_app_size(os.path.join(folder, 'partitions.csv')) or STORAGE_LIMIT,
+            'calibrated': True, 'build_time': os.path.getmtime(elf)}
+
+
+def load_calibration(path=None):
+    try:
+        with open(path or CALIBRATION) as f:
+            saved = json.load(f)
+        return {key: saved.get(key, 0) if key == 'build_time' else saved[key] for key in ESTIMATE}
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(ESTIMATE)
+
+
+# =====================================================================
+# The test tool: play some of the level's cells right away, with a chosen player
+# =====================================================================
+def test_level(cells, powers, chosen, start):
+    """Only the chosen cells, with the player start moved to start = (cell x, cell y, square)."""
+    level = {key: [EMPTY if c == 'u' else c for c in cells[key]] for key in chosen}
+    level[start[:2]][start[2]] = 'u'
+    return level, {key: name for key, name in powers.items() if key[:2] in chosen}
+
+
+def test_player_header(keys, health, swords, power_ups):
+    """test_player.h: the test player's stats, given to them every time they spawn."""
+    lines = ["// Written by Gambeson Level Maker's test tool. The test player starts with these.",
+             'void applyTestPlayer(Player& p) {',
+             f'  p.keys = {keys};',
+             f'  p.hp = p.maxHp = {health};',
+             f'  p.up.swords = {swords};']
+    lines += [f'  givePowerUp(p, POWER_{name}, false);' for name in power_ups]
+    return '\n'.join(lines + ['}']) + '\n'
+
+
+def find_compiler():
+    """g++, from w64devkit in the parent folder (like PlayOnComputer.bat) or the PATH."""
+    devkit = os.path.join(PARENT, 'w64devkit', 'bin', 'g++.exe')
+    return devkit if os.path.exists(devkit) else shutil.which('g++')
+
+
+def prepare_test(cells, powers, keys, health, swords, power_ups):
+    """Copies the sketch to simulator/test_build with the test level in it.
+    Returns the command that builds it, and the program it makes."""
+    if os.path.isdir(TEST_BUILD):
+        shutil.rmtree(TEST_BUILD)
+    shutil.copytree(SKETCH, TEST_BUILD)
+    export_to_header(cells, powers, os.path.join(TEST_BUILD, 'level.h'))
+    with open(os.path.join(TEST_BUILD, 'test_player.h'), 'w', encoding='utf-8') as f:
+        f.write(test_player_header(keys, health, swords, power_ups))
+    program = os.path.join(TEST_BUILD, 'GambesonTest' + ('.exe' if sys.platform == 'win32' else ''))
+    sources = [os.path.join(SIMULATOR, 'main.cpp'), os.path.join(SIMULATOR, 'runtime.cpp')] + \
+              [os.path.join(TEST_BUILD, name) for name in ('game.cpp', 'pixel_hardware.cpp', 'hotspot.cpp', 'websocket.cpp')]
+    command = [find_compiler(), '-std=gnu++17', '-O1', '-DGAMBESON_SIMULATOR', '-DGAMBESON_TEST',
+               '-I' + os.path.join(SIMULATOR, 'esp32'), '-I' + TEST_BUILD, '-o', program] + sources
+    if sys.platform == 'win32':
+        command.append('-lws2_32')
+    return command, program
+
+
+# =====================================================================
 # Toolbar icons, drawn with shapes so they work everywhere and follow the theme
 # =====================================================================
 def draw_icon(canvas, name, color, background):
     canvas.delete('all')
-    if name == 'undo':                       # an arrow going counterclockwise
+    if name == 'undo':                       # an arrow going counterclockwise: from the top, around to the right
         canvas.create_arc(6, 5, 22, 21, start=90, extent=270, style='arc', outline=color, width=2)
-        canvas.create_line(14, 5, 9, 5, arrow='last', arrowshape=(6, 7, 4), fill=color, width=2)
+        canvas.create_line(22, 14, 22, 7, arrow='last', arrowshape=(6, 7, 4), fill=color, width=2)   # at the arc's end
     elif name == DELETE:                     # a garbage can
         canvas.create_line(6, 7, 22, 7, fill=color, width=2)
         canvas.create_rectangle(11, 4, 17, 7, outline=color, width=2)
         canvas.create_polygon(8, 9, 20, 9, 18, 23, 10, 23, outline=color, fill='', width=2)
         for x in (12, 14, 16):
             canvas.create_line(x, 12, x, 20, fill=color)
+    elif name == TEST:                       # a play button
+        canvas.create_polygon(9, 5, 22, 13, 9, 21, outline=color, fill=color, width=1)
     elif name == 'eye_open':
         canvas.create_oval(4, 7, 24, 19, outline=color, width=2)
         canvas.create_oval(10, 9, 18, 17, outline=color, fill=color)
@@ -569,6 +787,9 @@ class LevelMaker(tk.Tk):
         self.looks = GameLooks()
         self.preview = Preview(self.looks)
         self.rects, self.texts, self.labels = {}, {}, {}   # (cell x, cell y, square) -> canvas items
+        self.test_cells = set()              # cells picked for testing (Shift+click with the test tool)
+        self.test_settings = {'keys': 0, 'health': self.looks.number('START_HP', 1), 'swords': 0, 'power_ups': set()}
+        self.build_process = self.test_process = None
         self.shown_colors = {}               # what each square's preview color is right now
         self.icon_images = []                # kept here so Python doesn't throw them away
         for size in ICON_SIZES:
@@ -616,10 +837,13 @@ class LevelMaker(tk.Tk):
         buttons = [
             (DELETE, row, 0, lambda e: self.select_tool(DELETE),
              'Delete tool (Delete key): click a cell to delete it. Asks first if anything is in it.'),
-            ('undo', row, 1, lambda e: self.undo(), f'Undo the last block you placed (Ctrl+Z). Remembers {UNDO_STEPS}.'),
-            ('eye', row + 1, 0, lambda e: self.toggle_preview(),
+            (TEST, row, 1, lambda e: self.select_tool(TEST),
+             'Test tool: click a cell to play it right away, with the keys, health, and upgrades you choose. '
+             'Shift+click cells first to test several together.'),
+            ('undo', row + 1, 0, lambda e: self.undo(), f'Undo the last block you placed (Ctrl+Z). Remembers {UNDO_STEPS}.'),
+            ('eye', row + 1, 1, lambda e: self.toggle_preview(),
              'Color preview: shows every square in its game colors, animated like the game.'),
-            ('theme', row + 1, 1, lambda e: self.toggle_dark(), 'Dark mode on or off.'),
+            ('theme', row + 2, 0, lambda e: self.toggle_dark(), 'Dark mode on or off.'),
         ]
         for name, r, column, action, tip in buttons:
             icon = tk.Canvas(self.bar, width=28, height=26, highlightthickness=0, relief='raised', borderwidth=2)
@@ -628,10 +852,12 @@ class LevelMaker(tk.Tk):
             Tooltip(icon, tip, self.theme)
             self.icons[name] = icon
         self.tool_widgets[DELETE] = self.icons[DELETE]
+        self.tool_widgets[TEST] = self.icons[TEST]
 
     def build_canvas(self):
         self.status = tk.Label(self, anchor='w', padx=8)
         self.status.pack(side='bottom', fill='x')
+        self.build_meter()
         area = tk.Frame(self)
         area.pack(side='left', fill='both', expand=True)
         self.canvas = tk.Canvas(area, highlightthickness=0, xscrollincrement=1, yscrollincrement=1)
@@ -646,6 +872,114 @@ class LevelMaker(tk.Tk):
                                   ('<Button-3>', self.on_right_click), ('<MouseWheel>', self.on_wheel),
                                   ('<Shift-MouseWheel>', self.on_wheel)]:
             self.canvas.bind(sequence, handler)
+
+    def build_meter(self):
+        """The panel on the right: how much RAM and storage the level uses, and what things cost."""
+        self.memory = load_calibration()
+        self.meter = tk.Frame(self, padx=10, pady=8)
+        self.meter.pack(side='right', fill='y')
+        self.meter_labels = []
+
+        def label(bold=False):
+            widget = tk.Label(self.meter, anchor='w', justify='left', wraplength=230,
+                              font=('Segoe UI', 9, 'bold' if bold else 'normal'))
+            widget.pack(fill='x')
+            self.meter_labels.append(widget)
+            return widget
+
+        self.bars = {}
+        for kind, title in (('ram', 'RAM for the game'), ('storage', 'Program storage')):
+            label(bold=True).config(text=title)
+            bar = tk.Canvas(self.meter, width=230, height=14, highlightthickness=0)
+            bar.pack(anchor='w', pady=2)
+            self.bars[kind] = (bar, label(), label())
+        label(bold=True).config(text='\nWhat things cost')
+        self.cost_text = label()
+        self.meter_note = label()
+        self.calibrate_button = tk.Button(self.meter, text='Paste Arduino\'s numbers...', command=self.ask_calibrate)
+        self.calibrate_button.pack(anchor='w', pady=6)
+        self.after(0, self.watch_builds)
+
+    def update_meter(self):
+        """Recounts the level and redraws the meter."""
+        counts = level_counts(self.cells)
+        ram, storage = level_usage(counts)
+        used = {'ram': ram + self.memory['ram_base'], 'storage': storage + self.memory['storage_base']}
+        limit = {'ram': RAM_LIMIT, 'storage': self.memory['storage_limit']}
+        left = {kind: limit[kind] - used[kind] for kind in used}
+        for kind, (bar, numbers, remaining) in self.bars.items():
+            share = used[kind] / limit[kind]
+            color = '#3fb950' if share < 0.75 else '#d29922' if share < 0.9 else '#f85149'
+            bar.delete('all')
+            bar.create_rectangle(0, 0, 230, 14, fill=self.theme('grid'), outline='')
+            bar.create_rectangle(0, 0, round(230 * min(share, 1)), 14, fill=color, outline='')
+            numbers.config(text=f'{used[kind]:,} of {limit[kind]:,} bytes ({share:.0%})')
+            if left[kind] >= 0:
+                remaining.config(text=f'{left[kind]:,} bytes left', fg=self.theme('text'))
+            else:
+                remaining.config(text=f'Over by {-left[kind]:,} bytes: it won\'t build!', fg='#f85149')
+        pickups = counts['nine'] + counts['eight']
+        lines = []
+        for thing, name in (('room', 'Room'), ('mover', 'Moving wall (x y X Y)'), ('nine', '9'), ('eight', '8'),
+                            ('hunter', 'b'), ('entrance', 'Doorway square between rooms')):
+            cost = COSTS[thing]
+            more = min(max(0, left[kind]) // cost[kind] for kind in ('ram', 'storage') if cost[kind])
+            if thing in ('nine', 'eight'):
+                more = min(more, MAX_PICKUPS - pickups)
+            price = f'{cost["ram"]} B RAM' + (f' + {cost["storage"]} B storage' if cost['storage'] else '')
+            lines.append(f'{name}: {price}\n    {counts[thing]:,} used, {more:,} more fit')
+        lines.append(f'9s and 8s together: {pickups} of {MAX_PICKUPS}')
+        lines.append('Every other block: free')
+        self.cost_text.config(text='\n'.join(lines))
+        if self.memory['build_time']:
+            when = time.strftime('%b %d, %H:%M', time.localtime(self.memory['build_time']))
+            note = f"\nExact, from Arduino's build at {when}. It updates by itself each time you compile."
+        elif self.memory['calibrated']:
+            note = "\nCalibrated with Arduino's numbers."
+        else:
+            note = ("\nEstimated: the ESP32's own share is a close guess. Compile the sketch in Arduino "
+                    "(with USE_HOTSPOT 1) and this becomes exact by itself.")
+        self.meter_note.config(text=note)
+
+    def watch_builds(self):
+        """Every few seconds: if Arduino has built the sketch since last time, calibrate from it."""
+        try:
+            elf = latest_build()
+            if elf and os.path.getmtime(elf) != self.memory['build_time']:
+                self.save_memory(calibrate_from_build(elf))
+        except (OSError, ValueError, struct.error):
+            pass                              # a build being written right now, or not this game's
+        self.after(BUILD_CHECK_MS, self.watch_builds)
+
+    def save_memory(self, memory):
+        self.memory = memory
+        try:
+            with open(CALIBRATION, 'w') as f:
+                json.dump(memory, f)
+        except OSError:
+            pass                              # still calibrated until the Level Maker closes
+        self.update_meter()
+
+    def ask_calibrate(self):
+        """Paste Arduino's compile output, so the meter knows exactly what the ESP32's own code uses."""
+        bg, text = self.theme('bar'), self.theme('text')
+        win = self.popup('Calibrate', None)
+        tk.Label(win, text='Export this level, compile the sketch in Arduino, then paste the lines it prints\n'
+                           '("Sketch uses ..." and "Global variables use ...") here:', justify='left',
+                 padx=10, pady=8, bg=bg, fg=text).pack()
+        box = tk.Text(win, width=70, height=6, bg=self.theme('field'), fg=text, insertbackground=text)
+        box.pack(padx=10)
+
+        def done():
+            try:
+                memory = calibrate(box.get('1.0', 'end'))
+            except ValueError as error:
+                messagebox.showerror('Calibrate', str(error))
+                return
+            win.destroy()
+            self.save_memory(memory)
+
+        self.popup_buttons(win, 'Calibrate', done)
 
     def select_tool(self, tool):
         self.tool = tool
@@ -674,6 +1008,12 @@ class LevelMaker(tk.Tk):
         self.file_button.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
         self.file_menu.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
         self.bar.config(bg=bar)
+        self.meter.config(bg=bar)
+        for widget in self.meter_labels:
+            widget.config(bg=bar, fg=text)
+        for canvas, _, _ in self.bars.values():
+            canvas.config(bg=bar)
+        self.calibrate_button.config(bg=hover, fg=text, activebackground=self.theme('selected'), activeforeground=text)
         self.status.config(bg=self.theme('status_bg'), fg=self.theme('status_fg'))
         self.canvas.config(bg=self.theme('canvas'))
         style = ttk.Style(self)              # the power-up dropdown
@@ -691,10 +1031,10 @@ class LevelMaker(tk.Tk):
         for tool, widget in self.tool_widgets.items():
             chosen = tool == self.tool
             widget.config(bg=self.theme('selected') if chosen else self.theme('button'), relief='sunken' if chosen else 'raised')
-            if tool != DELETE:
+            if tool not in (DELETE, TEST):
                 widget.config(fg=self.theme('text'))
         for name, icon in self.icons.items():
-            if name != DELETE:
+            if name not in (DELETE, TEST):
                 icon.config(bg=self.theme('button'))
             shape = {'eye': 'eye_open' if self.previewing else 'eye_closed', 'theme': 'moon' if self.dark else 'sun'}.get(name, name)
             draw_icon(icon, shape, self.theme('icon'), icon.cget('bg'))
@@ -730,6 +1070,9 @@ class LevelMaker(tk.Tk):
                     self.labels[key] = c.create_text(x0 + SQUARE / 2, y0 + SQUARE - 4, text='', font=SMALL_FONT,
                                                      fill='#d040a8', state=hidden)
                     self.update_label(cx, cy, i)
+        for cx, cy in self.test_cells & set(self.cells):      # cells picked for testing stay blue
+            ox, oy = self.origin(cx, cy)
+            c.create_rectangle(ox - 2, oy - 2, ox + CELL_PX + 2, oy + CELL_PX + 2, outline='#4aa3ff', width=3)
         self.cell_box = c.create_rectangle(0, 0, 0, 0, outline='#2f6fd6', width=3, state='hidden')
         self.square_box = c.create_rectangle(0, 0, 0, 0, outline='#e03030', width=2, state='hidden')
         width = GAP + (self.max_x - self.min_x + 1) * STEP
@@ -737,6 +1080,7 @@ class LevelMaker(tk.Tk):
         c.config(scrollregion=(0, 0, width, height))
         if self.previewing:
             self.paint_preview()
+        self.update_meter()
 
     @staticmethod
     def shown(char):
@@ -750,6 +1094,7 @@ class LevelMaker(tk.Tk):
         self.update_label(cx, cy, i)
         self.shown_colors.pop((cx, cy, i), None)
         self.mark_dirty()
+        self.update_meter()
 
     def update_label(self, cx, cy, i):
         """Under a 9: the first three letters of the power-up it gives."""
@@ -818,10 +1163,14 @@ class LevelMaker(tk.Tk):
         cx, cy, i = spot
         ox, oy = self.origin(cx, cy)
         sx, sy = ox + (i % SIZE) * SQUARE, oy + (i // SIZE) * SQUARE
+        whole_cell = self.tool in (DELETE, TEST)            # these tools work on whole cells
+        if whole_cell and (cx, cy) not in self.cells:
+            self.on_leave()
+            return
         self.canvas.coords(self.cell_box, ox - 2, oy - 2, ox + CELL_PX + 2, oy + CELL_PX + 2)
         self.canvas.coords(self.square_box, sx, sy, sx + SQUARE, sy + SQUARE)
-        self.canvas.itemconfig(self.cell_box, state='normal')
-        self.canvas.itemconfig(self.square_box, state='normal')
+        self.canvas.itemconfig(self.cell_box, state='normal', outline='#e03030' if self.tool == DELETE else '#2f6fd6')
+        self.canvas.itemconfig(self.square_box, state='hidden' if whole_cell else 'normal')
         note = '   (click to create this cell)' if (cx, cy) not in self.cells else ''
         if (cx, cy, i) in self.powers:
             note += f'   this 9 gives {self.powers[(cx, cy, i)]}'
@@ -837,13 +1186,23 @@ class LevelMaker(tk.Tk):
 
     def on_paint(self, event, clicked=False):
         spot = self.spot(event)
-        one_click_tool = self.tool in ('9', DELETE)       # these act on clicks, not drags
+        one_click_tool = self.tool in ('9', DELETE, TEST)  # these act on clicks, not drags
         if not spot or (one_click_tool and not clicked):
             return
         cx, cy, i = spot
         if self.tool == DELETE:
             if (cx, cy) in self.cells:
                 self.ask_delete_cell(cx, cy)
+            return
+        if self.tool == TEST:
+            if (cx, cy) not in self.cells:
+                return
+            if event.state & 0x1:           # Shift: pick (or unpick) it, and keep picking
+                self.test_cells ^= {(cx, cy)}
+                self.redraw()
+                self.on_hover(event)
+            else:
+                self.ask_test(cx, cy, event)
             return
         if self.tool == '9':
             self.ask_power_up(cx, cy, i, event)
@@ -870,6 +1229,31 @@ class LevelMaker(tk.Tk):
         self.canvas.xview_scroll(int(after[0] - before[0]), 'units')
         self.canvas.yview_scroll(int(after[1] - before[1]), 'units')
 
+    def popup(self, title, event):
+        """A small themed window next to the mouse. The level waits until it's closed."""
+        win = tk.Toplevel(self, bg=self.theme('bar'))
+        win.title(title)
+        win.transient(self)
+        win.resizable(False, False)
+        if event:
+            win.geometry(f'+{event.x_root + 12}+{event.y_root + 12}')
+        else:
+            win.geometry(f'+{self.winfo_rootx() + 120}+{self.winfo_rooty() + 120}')
+        return win
+
+    def popup_buttons(self, win, ok_label, ok):
+        """OK and Cancel along the bottom; Enter and Escape do the same."""
+        text = self.theme('text')
+        buttons = tk.Frame(win, pady=8, bg=self.theme('bar'))
+        buttons.pack()
+        look = dict(width=8, bg=self.theme('button'), fg=text, activebackground=self.theme('selected'), activeforeground=text)
+        tk.Button(buttons, text=ok_label, command=ok, **look).pack(side='left', padx=4)
+        tk.Button(buttons, text='Cancel', command=win.destroy, **look).pack(side='left', padx=4)
+        win.bind('<Return>', lambda e: ok())
+        win.bind('<Escape>', lambda e: win.destroy())
+        match_title_bar(win, self.dark)
+        win.grab_set()
+
     def ask_power_up(self, cx, cy, i, event):
         """A popup with a dropdown of every power-up. OK places the 9."""
         if not self.kinds:
@@ -878,11 +1262,7 @@ class LevelMaker(tk.Tk):
         names = [name for name, _ in self.kinds]
         about = dict(self.kinds)
         bg, text = self.theme('bar'), self.theme('text')
-        win = tk.Toplevel(self, bg=bg)
-        win.title('Power-up')
-        win.transient(self)
-        win.resizable(False, False)
-        win.geometry(f'+{event.x_root + 12}+{event.y_root + 12}')
+        win = self.popup('Power-up', event)
         tk.Label(win, text=f'Which power-up does the 9 at cell ({cx}, {cy}), square ({i % SIZE}, {i // SIZE}) give?',
                  padx=10, pady=8, bg=bg, fg=text).pack()
         choice = ttk.Combobox(win, values=names, state='readonly', width=24)
@@ -905,15 +1285,116 @@ class LevelMaker(tk.Tk):
             self.update_label(cx, cy, i)
             self.mark_dirty()
 
-        buttons = tk.Frame(win, pady=8, bg=bg)
-        buttons.pack()
-        look = dict(width=8, bg=self.theme('button'), fg=text, activebackground=self.theme('selected'), activeforeground=text)
-        tk.Button(buttons, text='OK', command=place, **look).pack(side='left', padx=4)
-        tk.Button(buttons, text='Cancel', command=win.destroy, **look).pack(side='left', padx=4)
-        win.bind('<Return>', lambda e: place())
-        win.bind('<Escape>', lambda e: win.destroy())
-        match_title_bar(win, self.dark)
-        win.grab_set()                      # the level waits until you choose
+        self.popup_buttons(win, 'OK', place)
+
+    def ask_test(self, cx, cy, event):
+        """Asks how the test player starts, then builds and runs the test."""
+        chosen = sorted((self.test_cells & set(self.cells)) | {(cx, cy)}, key=lambda c: (c[1], c[0]))
+        start = next(((x, y, i) for x, y in chosen for i, c in enumerate(self.cells[(x, y)]) if c == 'u'), None)
+        if not start:                       # no 'u' in these cells: the empty square nearest this one's middle
+            squares = sorted(range(SIZE * SIZE), key=lambda i: abs(i % SIZE - 4) + abs(i // SIZE - 4))
+            start = (cx, cy, next((i for i in squares if self.cells[(cx, cy)][i] == EMPTY), 40))
+        bg, text, field = self.theme('bar'), self.theme('text'), self.theme('field')
+        win = self.popup('Test', event)
+        names = ', '.join(f'({x}, {y})' for x, y in chosen)
+        tk.Label(win, text=f'Test cell{"s" if len(chosen) > 1 else ""} {names}', padx=10, pady=8, bg=bg, fg=text).pack()
+        form = tk.Frame(win, padx=10, bg=bg)
+        form.pack()
+        settings = self.test_settings
+        spin = dict(width=4, bg=field, fg=text, buttonbackground=self.theme('button'), insertbackground=text)
+        fields = {}
+
+        def row(r, label, widgets):
+            tk.Label(form, text=label, bg=bg, fg=text).grid(row=r, column=0, sticky='w', pady=2)
+            for column, widget in enumerate(widgets, 1):
+                widget.grid(row=r, column=column, sticky='w', padx=2, pady=2)
+
+        def number(name, value, low, high):
+            fields[name] = tk.StringVar(value=str(value))
+            return tk.Spinbox(form, from_=low, to=high, textvariable=fields[name], **spin)
+
+        cell_names = [f'{x}, {y}' for x, y in chosen]
+        start_cell = ttk.Combobox(form, values=cell_names, state='readonly', width=8)
+        start_cell.set(f'{start[0]}, {start[1]}')
+        row(0, 'Start in cell', [start_cell])
+        row(1, 'Start on square', [number('x', start[2] % SIZE, 0, SIZE - 1), number('y', start[2] // SIZE, 0, SIZE - 1)])
+        row(2, 'Health', [number('health', settings['health'], 1, self.looks.number('MAX_HP', 9))])
+        row(3, 'Keys', [number('keys', settings['keys'], 0, 99)])
+        row(4, 'Swords (8s)', [number('swords', settings['swords'], 0, 2)])
+        powers = {}
+        for k, (name, _) in enumerate(n for n in self.kinds if n[0] != 'IMMACULACY'):   # health covers that one
+            powers[name] = tk.BooleanVar(value=name in settings['power_ups'])
+            tk.Checkbutton(form, text=name, variable=powers[name], bg=bg, fg=text, selectcolor=field,
+                           activebackground=bg, activeforeground=text).grid(row=5 + k // 3, column=k % 3, sticky='w')
+
+        def go():
+            try:
+                values = {name: int(var.get()) for name, var in fields.items()}
+            except ValueError:
+                messagebox.showerror('Test', 'Every number needs to be a whole number.')
+                return
+            cell = tuple(int(n) for n in start_cell.get().split(','))
+            square = values['y'] * SIZE + values['x']
+            if not (0 <= values['x'] < SIZE and 0 <= values['y'] < SIZE) or self.cells[cell][square] not in (EMPTY, 'u'):
+                messagebox.showerror('Test', 'Start the player on an empty square.')
+                return
+            settings.update(health=values['health'], keys=values['keys'], swords=values['swords'],
+                            power_ups={name for name, var in powers.items() if var.get()})
+            win.destroy()
+            self.run_test(set(chosen), (cell[0], cell[1], square))
+
+        self.popup_buttons(win, 'Test', go)
+
+    def run_test(self, chosen, start):
+        """Builds the test copy of the game, then starts it (it opens your browser)."""
+        if not os.path.isdir(os.path.join(SIMULATOR, 'esp32')):
+            messagebox.showerror('No simulator folder', f'Testing needs the simulator folder (with esp32 inside it) at {SIMULATOR}.')
+            return
+        if not find_compiler():
+            messagebox.showerror('No C++ compiler', 'Testing builds the game, which needs g++. On Windows, extract '
+                                 'w64devkit into the parent folder (see PlayOnComputer.bat). On Linux: sudo apt install g++')
+            return
+        self.stop_test()
+        settings = self.test_settings
+        level, powers = test_level(self.cells, self.powers, chosen, start)
+        command, self.test_program = prepare_test(level, powers, settings['keys'], settings['health'], settings['swords'],
+                                                  [n for n, _ in self.kinds if n in settings['power_ups']])
+        self.build_log = os.path.join(TEST_BUILD, 'build_log.txt')
+        with open(self.build_log, 'w') as log:
+            self.build_process = subprocess.Popen(command, cwd=PARENT, stdout=log, stderr=subprocess.STDOUT,
+                                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        self.status.config(text='Building the test...')
+        self.after(200, self.check_build)
+
+    def check_build(self):
+        if self.build_process.poll() is None:
+            self.after(200, self.check_build)
+            return
+        failed = self.build_process.returncode != 0
+        self.build_process = None
+        if failed:
+            with open(self.build_log) as log:
+                messagebox.showerror('The test did not build', log.read()[-1500:])
+            self.status.config(text='')
+            return
+        self.test_process = subprocess.Popen([self.test_program], cwd=PARENT,
+                                             creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0))
+        self.status.config(text='Testing at http://localhost:8080 (close its window, or test again, to stop)')
+        self.after(1500, self.check_started)
+
+    def check_started(self):
+        if self.test_process and self.test_process.poll() is not None:
+            self.test_process = None
+            self.status.config(text='')
+            messagebox.showerror('The test stopped', 'The test game closed right away. Is Gambeson already running '
+                                 '(PlayOnComputer)? Close it and try again.')
+
+    def stop_test(self):
+        """Closes the test game if one is running."""
+        if self.test_process and self.test_process.poll() is None:
+            self.test_process.terminate()
+            self.test_process.wait()
+        self.test_process = None
 
     def ask_delete_cell(self, cx, cy):
         """Empty cells go right away. Cells with anything in them ask first."""
@@ -946,6 +1427,7 @@ class LevelMaker(tk.Tk):
     def delete_cell(self, cx, cy):
         self.remember()
         del self.cells[(cx, cy)]
+        self.test_cells.discard((cx, cy))
         self.powers = {key: name for key, name in self.powers.items() if key[:2] != (cx, cy)}
         self.redraw()
         self.mark_dirty()
@@ -1020,6 +1502,7 @@ class LevelMaker(tk.Tk):
 
     def quit_app(self):
         if self.okay_to_lose_changes():
+            self.stop_test()
             self.destroy()
 
 
