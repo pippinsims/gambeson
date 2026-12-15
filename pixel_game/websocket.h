@@ -4,7 +4,7 @@
 #include <WiFi.h>
 #include "pixel_config.h"
 
-const int MAX_SOCKETS = MAX_BROWSERS;
+const int MAX_SOCKETS = MAX_CONNECTIONS;
 
 struct WebEvents {
   void (*connected)(int socket);

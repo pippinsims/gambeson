@@ -18,12 +18,14 @@ const char T_CHASER     = 'E';   // walks toward the closest player, hits when n
 const char T_SILVER     = 'h';   // fires faster, sees ghosts, only its own reflected shot kills it
 const char T_GUARD      = 'H';   // red: walks like E, shoots like e. Attacked: turns silver for a while
 const char T_PINK       = 'p';   // doesn't move: spreads onto the squares around it. 3 health
+const char T_ANGLER     = 'P';   // like an 'e', but it shoots along the pixel line to you, at any angle
 const char T_HUNTER     = 'b';   // hunts the nearest player through every room (see Hunters in game.cpp)
 const char T_KEY        = 'd';
 const char T_KEY_DOOR   = 'D';   // walk into it with a key to open it
 const char T_POWERUP    = '9';   // a power-up: which one is set in POWER_UPS below
 const char T_SWORD      = '8';   // sword upgrade: makes your swing reach more squares
-// '9' and '8' are picked up by each player separately, and come back when you die.
+// '9' and '8' are picked up by each player separately. When you die, yours are left in a pile
+// only you can see (with your keys, which anyone can take), or come back if nobody plays on.
 const char T_MOVER_X    = 'x';   // moving wall, starts right, bounces off walls
 const char T_MOVER_Y    = 'y';   // moving wall, starts up, bounces off walls
 const char T_PHASER_X   = 'X';   // moving wall, starts right, passes through walls
@@ -32,8 +34,8 @@ const char T_PHASER_Y   = 'Y';   // moving wall, starts up, passes through walls
 
 inline bool isDoor(char t)    { return t >= 'I' && t <= 'M'; }
 inline bool isButton(char t)  { return t >= 'i' && t <= 'm'; }
-inline bool isEnemy(char t)   { return t == T_ENEMY || t == T_CHASER || t == T_SILVER || t == T_GUARD || t == T_PINK; }
-inline bool hasHealth(char t) { return t == T_ENEMY || t == T_CHASER || t == T_GUARD || t == T_PINK; }   // can be hurt (silver H: only by reflected shots)
+inline bool isEnemy(char t)   { return t == T_ENEMY || t == T_CHASER || t == T_SILVER || t == T_GUARD || t == T_PINK || t == T_ANGLER; }
+inline bool hasHealth(char t) { return t == T_ENEMY || t == T_CHASER || t == T_GUARD || t == T_PINK || t == T_ANGLER; }   // can be hurt (silver H: only by reflected shots)
 constexpr bool isPickup(char t) { return t == T_POWERUP || t == T_SWORD; }
 constexpr bool isMover(char t) { return t == T_MOVER_X || t == T_MOVER_Y || t == T_PHASER_X || t == T_PHASER_Y; }
 
@@ -45,9 +47,10 @@ constexpr bool isMover(char t) { return t == T_MOVER_X || t == T_MOVER_Y || t ==
 //   LOOK_FAST_BLINK  the same, every SWORD_BLINK_MS
 //   LOOK_FIRE        flickering FIRE_RGB
 //   LOOK_EMERALD     shimmering COLOR_EMERALD with the glint
+//   LOOK_PINK        flickering PINK_RGB, with COLOR_PINK_GLINT sweeping in from any corner
 // Anything not listed (like empty floor) is off.
 // =====================================================================
-enum Look { LOOK_SOLID, LOOK_BLINK, LOOK_FAST_BLINK, LOOK_FIRE, LOOK_EMERALD };
+enum Look { LOOK_SOLID, LOOK_BLINK, LOOK_FAST_BLINK, LOOK_FIRE, LOOK_EMERALD, LOOK_PINK };
 struct TileLook { char c; Look look; uint32_t color; };
 
 const TileLook TILE_LOOKS[] = {
@@ -64,7 +67,8 @@ const TileLook TILE_LOOKS[] = {
   {T_ENEMY,      LOOK_SOLID,      COLOR_ENEMY},
   {T_CHASER,     LOOK_SOLID,      COLOR_ENEMY},
   {T_GUARD,      LOOK_SOLID,      COLOR_ENEMY},        // silver while its shield is up
-  {T_PINK,       LOOK_SOLID,      COLOR_PINK},
+  {T_PINK,       LOOK_PINK,       0},
+  {T_ANGLER,     LOOK_SOLID,      COLOR_ANGLER},
   {T_HUNTER,     LOOK_SOLID,      COLOR_HUNTER},
   {T_SILVER,     LOOK_SOLID,      COLOR_SILVER},
   {T_KEY,        LOOK_BLINK,      COLOR_KEY},
@@ -89,6 +93,7 @@ inline bool blocks(char t) {
     case T_SILVER:
     case T_GUARD:
     case T_PINK:
+    case T_ANGLER:
     case T_KEY_DOOR:
       return true;
     default:
@@ -101,12 +106,12 @@ inline bool blocks(char t) {
 // kind added here (plus a case in collectPowerup() in game.cpp) shows up there.
 // =====================================================================
 enum PowerUp {
-  POWER_BLAST,        // letting go of B fires a shot
+  POWER_BLAST,        // letting go of B fires a shot (alongside LIGHTNING's, if it fires too)
   POWER_LUNGE,        // A while holding a direction steps, then swings
   POWER_AEGIS,        // B shields instantly
-  POWER_LIGHTNING,    // hold B until your shield is up, let go to fire a steerable lightning shot
+  POWER_LIGHTNING,    // hold B until your shield is up (at once with AEGIS), let go to fire a steerable lightning shot
   POWER_RUN,          // hold a direction to run
-  POWER_C,            // press A + B together to send out a ghost
+  POWER_C,            // hold A and B together to send out a ghost (your shield stays up over you while it's out)
   POWER_IMMACULACY,   // +1 max health, and heals you fully
 };
 struct PowerUpSpot { int cellX, cellY, x, y; PowerUp power; };
@@ -120,700 +125,127 @@ struct Cell { int x, y; char map[CELL_SIZE + 1]; };
 
 // LEVELMAKER START: Gambeson Level Maker's Export replaces everything between these two lines
 constexpr Cell LEVEL[] = {
-  {2, -6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {3, -6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {4, -6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {5, -6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {7, -6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nwwwwnnnn"
-    "wznnnwwnn"
-    "wwnwnnnwn"},
-  {8, -6,
-    "wnfnfnnn9"
-    "wnfnnnfnf"
-    "wnnffnfnn"
-    "wnfnnnffn"
-    "wnfnnfnfn"
-    "wnnfnnnfn"
-    "wnnfnfnnn"
-    "wnfnnffff"
-    "wnnnfnnnf"},
-  {-2, -5,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {-1, -5,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {0, -5,
-    "nYnYxYnYn"
-    "XdnnXnnnX"
-    "nnfnnnnnn"
-    "XnnnXnnnX"
-    "yYnYxYnYy"
-    "XnnnXnnnX"
-    "nnnnnnhnn"
-    "XnnnXnnnX"
-    "nYnYnYnYn"},
-  {1, -5,
-    "fnnnznnnf"
-    "fwwwwwwwf"
-    "wfnenenfw"
-    "wnEnEnnnw"
-    "wenEnnnnw"
-    "wnEnnnnnn"
-    "wennnnnnn"
-    "wnnnnnnnw"
-    "wfnnnnnfw"},
-  {2, -5,
-    "fnnnnnnnn"
-    "fnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wnnnnnnnn"
-    "nnnnnnnnn"},
-  {5, -5,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {6, -5,
-    "fwfwfwfwf"
-    "wZwywywyw"
-    "nnnnnnnnx"
-    "wnwwwwwww"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnw"
-    "nnnnnnnnn"
-    "nnnnnnnnw"},
-  {7, -5,
-    "nwmwnnnnw"
-    "wwwwwwwKn"
-    "iwInnnkwn"
-    "wnnffwwwn"
-    "nnwffdILn"
-    "nwnnnwwww"
-    "wnnwnifww"
-    "nJwfwflMn"
-    "wwjnfwfww"},
-  {8, -5,
-    "wnnnfnnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wnnnnnnnn"
-    "wnnnnnnnn"
-    "nnnnnnnnn"
-    "wnnnnnnnn"},
-  {-2, -4,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {0, -4,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {1, -4,
-    "wfeEndnfw"
-    "nwwwwwwwn"
-    "nznnznnzn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "fnznnnznf"},
-  {3, -4,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {4, -4,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {5, -4,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {6, -4,
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnw"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {7, -4,
-    "wnnnnnwww"
-    "wnnnnnwnn"
-    "wnnnnnwnn"
-    "wwnnnzwnn"
-    "wznnnwwnn"
-    "wnnnnnwnn"
-    "snnnnnwnn"
-    "nwnnnwnnn"
-    "nnwwwnnnn"},
-  {8, -4,
-    "wnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnHnnnnn"
-    "nnnnnnnnn"
-    "nnnnnHnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {-2, -3,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnHnnnn"
-    "nnnnnnnnn"
-    "nnnnnHnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {-1, -3,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnbnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {1, -3,
-    "fnwnnnwnf"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {2, -3,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {3, -3,
-    "nnnnnnnnn"
-    "nnnnennnn"
-    "nnnnEnnnn"
-    "nnnEnEnnn"
-    "nnEeneEnn"
-    "nEEndeEEh"
-    "nnEnEeEnn"
-    "nnnEnEnnn"
-    "nnnnEnnnn"},
-  {6, -3,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {7, -3,
-    "nnwwwnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {-1, -2,
-    "wwwwwnnnn"
-    "nnnnwwnnn"
-    "nnnnnwfnn"
-    "nnnnnnwZn"
-    "nnndnnwnw"
-    "nnnnnnnnw"
-    "nnEnnnnnn"
-    "nnnnnnnww"
-    "nnnnnnnnw"},
-  {0, -2,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnn9ndnn"
-    "fnnnnnnnn"
-    "swnnnnnnn"
-    "nwfnnnnnn"
-    "nnwwnnnnn"},
-  {2, -2,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {3, -2,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
   {-1, -1,
-    "nnnnnnnnw"
-    "ennnnnnnw"
-    "nnnnnnnnw"
-    "Enennnnnw"
-    "nnnEnnnnw"
-    "nEnnennnw"
-    "nnnnnnenw"
-    "nnEnEnnnw"
-    "wwwwwwwww"},
+    "wwwwwwwww"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wwwwnwwww"},
   {0, -1,
-    "nxnwfnnnn"
-    "nnxnwwndn"
-    "nnnxnwfnn"
-    "nnnnxnwwn"
-    "nnnxnnnwn"
-    "nnxnnenwn"
-    "nxnnnnnwn"
-    "xnnnnnnwh"
-    "nnnnnnnww"},
-  {1, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwwwwwwww"},
-  {2, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwwwwwwww"},
-  {3, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwwwwwwww"},
-  {4, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnw"
-    "nnnnnnnwj"
-    "nnnnwwwwn"
-    "nnnnwwwJw"
-    "wwwzwwwnw"
-    "ssnnnnnnw"},
-  {5, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wwnnnnnnn"
-    "Jnnnnnnnn"
-    "wwnnnnnnn"
-    "jwnnnnnnn"
-    "nwnnnnnnn"},
-  {6, -1,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
+    "wwwwwwwww"
+    "wnnnnnnnw"
+    "wnEnnnEnw"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wnnnnnnnw"
+    "wnnwnwnnw"
+    "wnnnnnnnw"
+    "wwwwnwwww"},
   {-1, 0,
-    "wwwwwwwnw"
-    "nLKJIlDyD"
-    "nwwwwwwnw"
-    "nnnnfkDyD"
-    "nnnnwwwnw"
-    "nnnnfjDyD"
-    "nn8nwwwnw"
-    "nnnnfiDyD"
-    "ennnwwwnw"},
-  {0, 0,
-    "wnnnnnnwj"
-    "Jnnnnnnww"
-    "wnennnnnn"
-    "Jnnwnwnnn"
-    "wnnnunnnn"
-    "Jnnwnwnnn"
-    "wnnnnnwnn"
-    "Jnnnnnnwn"
-    "wnennnnnn"},
-  {1, 0,
-    "sssssssss"
-    "wfwfwfwfw"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnEnn"
-    "nnnnnnnnE"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "wzwzwzwzw"},
-  {2, 0,
-    "nnnnnnnnn"
-    "wwwwwwwww"
-    "nnnnEnnEn"
-    "nnnEnnEnn"
-    "nnnnEnnEn"
-    "nnnnEnEn8"
-    "nnnEnnnEn"
-    "nnnnEnEnn"
-    "fnnnfnnnf"},
-  {3, 0,
-    "JssInnnnn"
-    "wzwwwzwww"
-    "nnnnnnzwj"
-    "nnnnnnwww"
-    "nnnnnnnnn"
-    "nnnnnnnnd"
-    "nnnnnnnnn"
-    "nwwzzwwwn"
-    "fwmwmwiwf"},
-  {4, 0,
-    "Dswwwwwww"
-    "wwfn9nfnw"
-    "snnnnnnnw"
-    "whnnnnnhw"
-    "wnnnnnnnw"
     "wwwwDwwww"
+    "wnnnnnenw"
     "wnnnnnnnw"
-    "wnznnnznw"
-    "wnnnnnnnw"},
-  {5, 0,
-    "nwwwwwwww"
-    "nsnnnnnnZ"
-    "nwwwwwwws"
-    "nwEndnnnn"
-    "nw9hnnnnn"
-    "nwnnnnnnn"
-    "nwwwwwwws"
-    "nsnnnnnnZ"
-    "nwwwwwwww"},
-  {6, 0,
-    "nnnnnnnnn"
+    "wnnwnwnnw"
     "wnnnnnnnn"
-    "ewnnnnnnn"
-    "nnwnnnnnn"
-    "nnnwnnnnn"
-    "nnnnwnnnn"
-    "nnnnfwnnn"
-    "nnnnffwnn"
-    "nnnnfwnnn"},
-  {-1, 1,
-    "wwwwwwwww"
-    "wffnnnffw"
-    "wnnnnnnew"
-    "wnhnnnEnZ"
-    "wf9DnEEnn"
-    "wnhnnnEnZ"
-    "wnnnnnnew"
-    "wffnnnffw"
+    "wnnwnwnnw"
+    "wnnnnnnnw"
+    "wnhnnnnnw"
     "wwwwwwwww"},
-  {0, 1,
-    "wswwwwwww"
-    "wnnnnnnnn"
-    "wnnnnnnnn"
-    "wnnnnnnnn"
-    "snnn9nnnn"
-    "wnnn9nnnn"
-    "wnnnnnnnn"
-    "wnnnnnnnn"
-    "wnnnnnnnn"},
-  {1, 1,
-    "nnnnnnnnn"
-    "nnnnnnnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnf"
-    "nnnnnnnnf"
-    "nnnnnnnnn"},
-  {2, 1,
-    "nnnnfnnnf"
-    "fffffffff"
-    "nfnfnfnfn"
-    "nfnnnfnnn"
-    "fnnnnfnfn"
-    "nnnfnnnnn"
-    "fnfnnfnfn"
-    "fnfnffnfn"
-    "nnnnffdnf"},
-  {3, 1,
-    "fssZssssf"
-    "fnnnnnnnf"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnn9nnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "fnnnnnnnn"},
-  {4, 1,
-    "wnnnnnnnw"
-    "wnznnnznw"
-    "wnnnnnnnw"
-    "wnnnnnnnw"
-    "nnnnnnnnw"
-    "wnznnnznw"
-    "wnnnnnnnw"
-    "wnfn9nfnw"
-    "wwwwwwwss"},
-  {5, 1,
-    "nwnennnnn"
-    "nw9nnnnnn"
-    "nznnnnnnn"
-    "nwwwwwwff"
-    "nnnnnnnwf"
-    "wnnzwznnw"
-    "nzwnnnwnw"
-    "wwwwwwwnw"
-    "nnnnnnnnw"},
-  {6, 1,
-    "nnnnwnnnn"
-    "nnnwnnnnn"
-    "nnnnnnnnn"
-    "fwnnnnnnn"
-    "wnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {1, 2,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "EEHEEEHEE"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {2, 2,
-    "nnnnffnnf"
-    "nnnnnnnnE"
-    "nnnnfefnE"
-    "nnnnehenE"
-    "EEEEfefnE"
-    "nwwwnnnnE"
-    "yndnynnnE"
-    "nwwwnnnnE"
-    "fffffnnnE"},
-  {3, 2,
-    "fEyEynEEE"
-    "nnnnnnnnX"
-    "XnnnnnynE"
-    "nnXnnnnnE"
-    "nXnnnnnXn"
-    "nnnnnynnE"
-    "XnnnnnnnE"
-    "EynnnnnnX"
-    "EEEyEEEyE"},
-  {4, 2,
-    "ynhfefffE"
-    "nnnnEnnnE"
-    "nynEEEEnE"
-    "nnnnEnnnE"
-    "nnnnnnnnE"
-    "nnnnEnnnE"
-    "nnnEEEEnE"
-    "nnnnEnnnE"
-    "nnhfefffE"},
-  {5, 2,
+  {0, 0,
+    "wwwwnwwww"
+    "wdwnnnnnw"
+    "wsnnnnniw"
+    "wnnwwwnnw"
+    "Innnunnnn"
+    "wnnwwwnnw"
+    "wnennnnnw"
+    "wnnnnn8nw"
+    "wwwwnwwww"},
+  {1, 0,
     "wwwwwwwww"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnHnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {6, 2,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {7, 6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {8, 6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
-  {9, 6,
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"
-    "nnnnnnnnn"},
+    "wnnnnnn8w"
+    "wnfffffnw"
+    "wnnnnnnnw"
+    "nnnnxnnnn"
+    "wnnnnnnnw"
+    "wnfffffnw"
+    "wnnn9nnnw"
+    "wwwwnwwww"},
+  {2, 0,
+    "wwwwwwwww"
+    "wnnnnnnnn"
+    "wnwwwwwnw"
+    "wnwn9nwnw"
+    "nnwnnnwnw"
+    "wnwwnwwnw"
+    "wnnnnnnnw"
+    "wnnnEnnnw"
+    "wwwwwwwww"},
+  {3, 0,
+    "wwwwwwwww"
+    "nnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnenpnw"
+    "wnnnnnnnw"
+    "wnHnnnnnw"
+    "wnnnnnnnw"
+    "wwnwwwnww"},
+  {0, 1,
+    "wwwwnwwww"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "znnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnZ"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wwwwnwwww"},
+  {1, 1,
+    "wwwwnwwww"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnhnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnnnnn9w"
+    "wwwwwwwww"},
+  {3, 1,
+    "wwnwwwnww"
+    "wnnwnnnnw"
+    "wwwwnnnnw"
+    "wnnnynnnw"
+    "wnnnnnnnw"
+    "wnpnnnnnw"
+    "wnnnnnenw"
+    "wbnnnnnnw"
+    "wwwwwwwww"},
+  {0, 2,
+    "wwwwnwwww"
+    "wnnnnnnnw"
+    "wnYnnnynw"
+    "wnnnnnnnw"
+    "wnnwwwnnw"
+    "wnnnnnnnw"
+    "wnnnnnnnw"
+    "wnnn9nnnw"
+    "wwwwwwwww"},
 };
 
 // Which power-up each '9' gives: {cell x, cell y, square x, square y, power-up}
 const PowerUpSpot POWER_UPS[] = {
-  {-1, 1, 2, 4, POWER_C},
-  {0, -2, 4, 4, POWER_AEGIS},
-  {0, 1, 4, 4, POWER_BLAST},
-  {0, 1, 4, 5, POWER_IMMACULACY},
-  {3, 1, 4, 4, POWER_RUN},
-  {4, 0, 4, 1, POWER_IMMACULACY},
-  {4, 1, 4, 7, POWER_IMMACULACY},
-  {5, 0, 2, 4, POWER_IMMACULACY},
-  {5, 1, 2, 1, POWER_LUNGE},
-  {8, -6, 8, 0, POWER_IMMACULACY},
+  {-1, -1, 4, 4, POWER_AEGIS},
+  {0, -1, 4, 4, POWER_BLAST},
+  {0, 1, 4, 7, POWER_RUN},
+  {0, 2, 4, 7, POWER_IMMACULACY},
+  {1, 0, 4, 7, POWER_LIGHTNING},
+  {1, 1, 7, 7, POWER_C},
+  {2, 0, 4, 3, POWER_LUNGE},
 };
 // LEVELMAKER END
 const int NUM_CELLS = sizeof(LEVEL) / sizeof(LEVEL[0]);

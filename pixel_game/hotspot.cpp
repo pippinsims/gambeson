@@ -1,9 +1,10 @@
 // The WiFi hotspot: each browser that opens the page becomes a player.
 //
 // Messages to a browser start with one letter:
-//   'C' + 12 bytes         sent once at the start, so the page matches pixel_config.h:
-//                          NOISE_RATE_US (2), COLOR_EMERALD (r, g, b), COLOR_GLINT (r, g, b),
-//                          GLINT_EVERY_MS (2), GLINT_STEP_MS (2)
+//   'C' + 18 bytes         sent once at the start, so the page matches pixel_config.h:
+//                          NOISE_RATE_US (2), GLINT_EVERY_MS (2), GLINT_STEP_MS (2), FIRE_RGB (r, g, b),
+//                          and COLOR_EMERALD, COLOR_EMERALD_DARK, COLOR_GLINT (r, g, b each), so the
+//                          page can tell fire and emerald apart (it brightens them its own way)
 //   'F' + 81 x (r, g, b)   a new screen, row by row, top-left first
 //   'S' + 2 bytes          the buzzer: 0 = off, -1 = static, otherwise a tone in Hz
 //   'X'                    the game is full
@@ -16,6 +17,7 @@
 
 #include <WiFi.h>
 #include "game.h"
+static_assert(MAX_CONNECTIONS <= 10, "The ESP32's hotspot lets at most 10 phones (or guests) join at once");
 #include "websocket.h"
 #include "web_page.h"
 
@@ -25,18 +27,20 @@ static uint8_t sentFrame[MAX_SOCKETS][1 + CELL_SIZE * 3];   // the last screen e
 
 static void onConnected(int s) {
   socketPlayer[s] = addPlayer();
-  if (socketPlayer[s] < 0) {
+  if (socketPlayer[s] < 0) {              // every player slot is taken (see MAX_CONNECTIONS)
     const uint8_t full = 'X';
     webSend(s, &full, 1);
     webClose(s);
     return;
   }
-  const uint8_t setup[13] = {
+#define RGB_BYTES(c) (uint8_t)((c) >> 16), (uint8_t)((c) >> 8), (uint8_t)(c)
+  const uint8_t setup[19] = {
     'C', NOISE_RATE_US >> 8, NOISE_RATE_US & 0xFF,
-    (uint8_t)(COLOR_EMERALD >> 16), (uint8_t)(COLOR_EMERALD >> 8), (uint8_t)COLOR_EMERALD,
-    (uint8_t)(COLOR_GLINT >> 16), (uint8_t)(COLOR_GLINT >> 8), (uint8_t)COLOR_GLINT,
     (uint8_t)(GLINT_EVERY_MS >> 8), (uint8_t)GLINT_EVERY_MS, (uint8_t)(GLINT_STEP_MS >> 8), (uint8_t)GLINT_STEP_MS,
+    FIRE_RGB[0], FIRE_RGB[1], FIRE_RGB[2],
+    RGB_BYTES(COLOR_EMERALD), RGB_BYTES(COLOR_EMERALD_DARK), RGB_BYTES(COLOR_GLINT),
   };
+#undef RGB_BYTES
   webSend(s, setup, sizeof(setup));
   sentSound[s] = 0;
   sentFrame[s][0] = 0;                    // nothing sent yet
@@ -53,7 +57,7 @@ static void onMessage(int s, const uint8_t* data, int len) {
 
 void hotspotSetup() {
   for (int s = 0; s < MAX_SOCKETS; s++) socketPlayer[s] = -1;
-  WiFi.softAP(HOTSPOT_NAME, HOTSPOT_PASSWORD, 1, 0, MAX_BROWSERS);
+  WiFi.softAP(HOTSPOT_NAME, HOTSPOT_PASSWORD, 1, 0, MAX_CONNECTIONS);
 #ifndef GAMBESON_SIMULATOR                 // the simulator (PlayOnComputer) prints its own address
   Serial.printf("Join the WiFi \"%s\" (password \"%s\") and open http://%s\n",
                 HOTSPOT_NAME, HOTSPOT_PASSWORD, WiFi.softAPIP().toString().c_str());

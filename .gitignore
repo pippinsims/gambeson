@@ -1,5 +1,8 @@
 levelmaker/build/
 *.spec
-/levels/
 *.exe
-/w64devkit/
+levels/
+simulator/build/
+simulator/test_build/
+tests/
+w64devkit/

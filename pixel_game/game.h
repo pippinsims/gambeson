@@ -1,4 +1,4 @@
-// The game: one shared world, and up to MAX_PLAYERS people in it.
+// The game: one shared world, and up to MAX_PLAYERS people in it (browsers and the device's buttons alike).
 // Nothing here touches hardware. The sketch feeds in button presses and shows
 // each player what they see and hear.
 #pragma once
