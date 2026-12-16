@@ -15,9 +15,9 @@ fi
 
 mkdir -p simulator/build
 echo "Building Gambeson..."
+# (every .cpp in pixel_game, like Arduino, so a new one is never left out)
 g++ -std=gnu++17 -O2 -DGAMBESON_SIMULATOR -Isimulator/esp32 -Ipixel_game -o simulator/build/Gambeson \
-    simulator/main.cpp simulator/runtime.cpp pixel_game/game.cpp pixel_game/pixel_hardware.cpp \
-    pixel_game/hotspot.cpp pixel_game/websocket.cpp pixel_game/guest.cpp || { echo; echo "The build failed. The messages above say why."; exit 1; }
+    simulator/main.cpp simulator/runtime.cpp pixel_game/*.cpp || { echo; echo "The build failed. The messages above say why."; exit 1; }
 echo
 echo "How will phones (and the ESP32) reach this computer?"
 echo "  W  over the WiFi this computer is on: phones join that WiFi too (the ESP32 can't)"

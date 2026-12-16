@@ -630,24 +630,24 @@ def to_cpp(levels):
         name = level_name(k)
         lines += [f'// Level {name}', f'constexpr Cell ROOMS_{name}[] = {{']
         for x, y in sorted_cells(level.cells):
-            lines.append(f'  {{{x}, {y},')
+            lines.append(f'    {{{x}, {y},')
             for r in range(SIZE):
                 row = ''.join(level.cells[(x, y)][r * SIZE:(r + 1) * SIZE])
-                lines.append(f'    "{row}"' + ('},' if r == SIZE - 1 else ''))
+                lines.append(f'        "{row}"' + ('},' if r == SIZE - 1 else ''))
         lines += ['};', "// Which power-up each '9' gives: {cell x, cell y, square x, square y, power-up}",
                   f'constexpr PowerUpSpot POWER_UPS_{name}[] = {{']
         spots = [(cx, cy, i, power) for (cx, cy, i), power in sorted(level.powers.items())
                  if (cx, cy) in level.cells and level.cells[(cx, cy)][i] == '9']
         for cx, cy, i, power in spots:
-            lines.append(f'  {{{cx}, {cy}, {i % SIZE}, {i // SIZE}, POWER_{power}}},')
+            lines.append(f'    {{{cx}, {cy}, {i % SIZE}, {i // SIZE}, POWER_{power}}},')
         if not spots:                              # C++ doesn't allow an empty list
-            lines.append('  {0, 0, -1, -1, PowerUp(0)},   // no 9s in this level')
+            lines.append('    {0, 0, -1, -1, PowerUp(0)},   // no 9s in this level')
         lines += ['};', "// Where each gate square leads: {cell x, cell y, square x, square y,  the same, in the level it joins}",
                   f'constexpr GateExit EXITS_{name}[] = {{']
         for (cx, cy, i), (tx, ty, j) in sorted(level.exits.items()):
-            lines.append(f'  {{{cx}, {cy}, {i % SIZE}, {i // SIZE},  {tx}, {ty}, {j % SIZE}, {j // SIZE}}},')
+            lines.append(f'    {{{cx}, {cy}, {i % SIZE}, {i // SIZE},  {tx}, {ty}, {j % SIZE}, {j // SIZE}}},')
         if not level.exits:
-            lines.append('  {0, 0, -1, -1,  0, 0, -1, -1},   // no gates in this level')
+            lines.append('    {0, 0, -1, -1,  0, 0, -1, -1},   // no gates in this level')
         lines += ['};', '']
     lines += ["// Every level. The game starts in the first. The last list is which level each gate number joins",
               "// ('1' first): another level, by its place in this list from 0, or -1.",
@@ -656,7 +656,7 @@ def to_cpp(levels):
         name = level_name(k)
         gates = ', '.join(str(level.gates.get(gate, -1)) for gate in GATES)
         joins = ', '.join(f'{gate} to {level_name(to)}' for gate, to in sorted(level.gates.items()))
-        lines.append(f'  {{ROOMS_{name}, lengthOf(ROOMS_{name}), POWER_UPS_{name}, lengthOf(POWER_UPS_{name}), '
+        lines.append(f'    {{ROOMS_{name}, lengthOf(ROOMS_{name}), POWER_UPS_{name}, lengthOf(POWER_UPS_{name}), '
                      f'EXITS_{name}, lengthOf(EXITS_{name}), {{{gates}}}}},' + f'   // {name}' + (f': gate {joins}' if joins else ''))
     lines.append('};')
     return '\n'.join(lines) + '\n'
@@ -1042,10 +1042,10 @@ def test_player_header(keys, health, swords, power_ups):
     """test_player.h: the test player's stats, given to them every time they spawn."""
     lines = ["// Written by Gambeson Level Maker's test tool. The test player starts with these.",
              'void applyTestPlayer(Player& p) {',
-             f'  p.keys = {keys};',
-             f'  p.hp = p.maxHp = {health};',
-             f'  p.up.swords = {swords};']
-    lines += [f'  givePowerUp(p, POWER_{name}, false);' for name in power_ups]
+             f'    p.keys = {keys};',
+             f'    p.hp = p.maxHp = {health};',
+             f'    p.up.swords = {swords};']
+    lines += [f'    givePowerUp(p, POWER_{name}, false);' for name in power_ups]
     return '\n'.join(lines + ['}']) + '\n'
 
 

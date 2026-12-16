@@ -13,7 +13,9 @@
 // Files:
 //   pixel_config.h      pins, hotspot, tuning numbers, colors
 //   level.h             what each map character means, and every room
-//   game.cpp            the game itself (power-ups are near the top)
+//   game.cpp            the game: what the sketch calls (see game.h), each frame, and the world
+//   world.h             what the game's parts share, and a list of them (input.cpp, player.cpp,
+//                       enemies.cpp, walls.cpp, hunter.cpp, shots.cpp, screens.cpp, draw.cpp)
 //   sounds.h            sound effects
 //   font.h              letters for text screens
 //   pixel_hardware.cpp  LEDs, buttons, buzzer
@@ -34,38 +36,45 @@
 int devicePlayer = -1;                    // the player using the device's own buttons
 bool guest = false;                       // another machine runs the game: this one is a screen and buttons for it
 
-void onDeviceButton(int button, bool down) {
-  if (devicePlayer < 0) {                 // the first press joins
-    if (down) devicePlayer = addPlayer();
-    return;
-  }
-  playerButton(devicePlayer, button, down);
+// The first press joins
+void onDeviceButton(int button, bool down)
+{
+    if (devicePlayer >= 0) playerButton(devicePlayer, button, down);
+    else if (down) devicePlayer = addPlayer();
 }
 
-void setup() {
-  Serial.begin(115200);
-  hardwareSetup();
-  guest = guestSetup();
-  if (guest) return;
-  gameSetup();
-  hotspotSetup();
+void setup()
+{
+    Serial.begin(115200);
+    hardwareSetup();
+    guest = guestSetup();
+    if (guest) return;
+    gameSetup();
+    hotspotSetup();
 }
 
-void loop() {
-  if (guest) {
-    guestUpdate();
-    return;
-  }
-  readButtons(onDeviceButton);
-  hotspotUpdate();
-  bool newFrame = gameUpdate();
-
-  int viewer = (devicePlayer >= 0) ? devicePlayer : firstPlayer();
-  setBuzzer(viewSound(viewer));
-  if (newFrame) {
+// The device's own screen and buzzer follow its own player, or the first browser player
+void showDevice(bool newFrame)
+{
+    int viewer = devicePlayer >= 0 ? devicePlayer : firstPlayer();
     uint32_t pixels[CELL_SIZE];
+    setBuzzer(viewSound(viewer));
+    if (!newFrame) return;
     viewPixels(viewer, pixels);
     showPixels(pixels);
-  }
-  hotspotSend(newFrame);
+}
+
+void hostGame()
+{
+    readButtons(onDeviceButton);
+    hotspotUpdate();
+    bool newFrame = gameUpdate();
+    showDevice(newFrame);
+    hotspotSend(newFrame);
+}
+
+void loop()
+{
+    if (guest) guestUpdate();
+    else hostGame();
 }

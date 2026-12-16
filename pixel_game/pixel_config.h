@@ -46,6 +46,7 @@ const unsigned long BLINK_MS       = 250;   // how fast keys, buttons, and '9's 
 const unsigned long SWITCH_ON_MS   = 2 * BLINK_MS;   // a 'q' you hit stays on for one whole blink (on and off)
 const unsigned long SWORD_BLINK_MS = 100;   // how fast '8's blink
 const unsigned long HURT_MS        = 400;   // health flash (and safety time) after a hit
+const unsigned long HURT_FLASH_MS  = 60;    // ...the health number blinks on and off this fast
 const unsigned long TEXT_SCROLL_MS = 90;
 const unsigned long HEALTH_TICK_MS = 400;
 const unsigned long GLINT_EVERY_MS = 3000;  // time between emerald glints
@@ -57,11 +58,14 @@ const unsigned long EMERALD_MAX_MS = 1000;  // 0.5 to 1 second
 const unsigned long DEBOUNCE_MS    = 20;
 const unsigned long GUARD_SHIELD_MS = 2000; // how long an H keeps its silver shield up after an attack
 const int GUARD_DELAY_STEPS = 3;            // ...and how many swing steps it takes to get it up (time for one hit)
+const unsigned long GUARD_SHOT_MS = ENEMY_FIRE_MS / 4;  // a red H shoots this long after each step
 const unsigned long PINK_SPREAD_MS = ENEMY_FIRE_MS;   // how often each room's 'p' spreads (0 to 3 new squares)
 const unsigned long HUNTER_STEP_MS   = ENEMY_FIRE_MS;      // b walking (as fast as a chaser)
+const unsigned long HUNTER_SHOT_MS   = HUNTER_STEP_MS / 4; // ...and walking, it shoots this long after each step
 const unsigned long HUNTER_CHARGE_MS = FRAME_MS;           // b charging, when you're close (bullet speed)
 const unsigned long HUNTER_SWEEP_MS  = ENEMY_FIRE_MS / 2;  // the shortest time between b's sweeps
 const unsigned long HUNTER_DASH_MS   = FRAME_MS;           // b crossing a moving wall's path (bullet speed)
+const unsigned long HUNTER_WAIT_MS   = FRAME_MS;           // b's way blocked (or not safe yet): how soon it looks again
 const unsigned long HUNTER_ROUTE_MS  = 1000;  // while someone else's room is awake, b re-plans this often
 const unsigned long HUNTER_GUARD_MS  = HUNTER_SWEEP_MS;  // after your attack hurts b, your next this soon doesn't (it steps back, or blocks)
 const int ENEMY_HP        = 3;
@@ -92,26 +96,23 @@ const int SCORE_PER_DEATH = -1;
 // =====================================================================
 const int NOISE         = -1;               // a "frequency" that means static
 const int NOISE_RATE_US = 2000;             // higher = deeper static
-const int SONG_SHIFT    = 5;                // songs play this many octaves lower
 
 // =====================================================================
 // Colors. Which map character uses which color is in TILE_LOOKS in level.h.
 // Gambeson Level Maker reads the RGB(...) values here for its color preview,
 // and browsers get the fire and emerald colors here (they brighten those their own way).
 // =====================================================================
-constexpr uint32_t RGB(uint8_t r, uint8_t g, uint8_t b) {
-  return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-}
+constexpr uint32_t RGB(uint8_t r, uint8_t g, uint8_t b) { return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b; }
 
 // Each player's color, by join order. Everyone sees the same colors. (One for each of
 // MAX_PLAYERS: the build stops if one is missing, instead of a player being black.)
 const uint32_t PLAYER_COLORS[] = {
-  RGB(0, 200, 255),     // player 1: light blue
-  RGB(255, 140, 205),   // player 2: light pink (not green: the walls are green)
-  RGB(255, 160, 60),    // player 3: light orange
-  RGB(190, 120, 255),   // player 4: light purple
-  RGB(255, 110, 110),   // player 5: light red
-  RGB(200, 255, 80),    // player 6: light lime (yellow-green: far enough from the walls' blue-green)
+    RGB(0, 200, 255),     // player 1: light blue
+    RGB(255, 140, 205),   // player 2: light pink (not green: the walls are green)
+    RGB(255, 160, 60),    // player 3: light orange
+    RGB(190, 120, 255),   // player 4: light purple
+    RGB(255, 110, 110),   // player 5: light red
+    RGB(200, 255, 80),    // player 6: light lime (yellow-green: far enough from the walls' blue-green)
 };
 static_assert(sizeof(PLAYER_COLORS) / sizeof(PLAYER_COLORS[0]) == MAX_PLAYERS, "Give each of MAX_PLAYERS a color in PLAYER_COLORS");
 const uint32_t COLOR_SHIELD      = RGB(0, 0, 255);
@@ -137,8 +138,8 @@ const uint8_t PINK_RGB[3]  = {0x68, 0x1f, 0xce};       // 'p': flickers like fir
 const uint32_t COLOR_PINK_GLINT = RGB(0x1f, 0xce, 0x2a);   // the green glints that sweep across 'p' (#1fce2a)
 const uint8_t GHOST_RGB[3] = {0, 60, 255};
 const uint32_t LIGHTNING_COLORS[4] = {
-  RGB(180, 200, 255),   // 0: bluish white (resting color)
-  RGB(255, 180, 210),   // 1: pale pink
-  RGB(255, 255, 255),   // 2: full white
-  RGB(150, 190, 255),   // 3: pale blue
+    RGB(180, 200, 255),   // 0: bluish white (resting color)
+    RGB(255, 180, 210),   // 1: pale pink
+    RGB(255, 255, 255),   // 2: full white
+    RGB(150, 190, 255),   // 3: pale blue
 };

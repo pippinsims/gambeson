@@ -19,7 +19,10 @@ if errorlevel 1 (
 
 if not exist simulator\build mkdir simulator\build
 echo Building Gambeson...
-g++ -std=gnu++17 -O2 -DGAMBESON_SIMULATOR -Isimulator\esp32 -Ipixel_game -o simulator\build\Gambeson.exe simulator\main.cpp simulator\runtime.cpp pixel_game\game.cpp pixel_game\pixel_hardware.cpp pixel_game\hotspot.cpp pixel_game\websocket.cpp pixel_game\guest.cpp -lws2_32
+rem Every .cpp in pixel_game, like Arduino, so a new one is never left out
+set "SOURCES="
+for %%f in (pixel_game\*.cpp) do call set "SOURCES=%%SOURCES%% %%f"
+g++ -std=gnu++17 -O2 -DGAMBESON_SIMULATOR -Isimulator\esp32 -Ipixel_game -o simulator\build\Gambeson.exe simulator\main.cpp simulator\runtime.cpp %SOURCES% -lws2_32
 if errorlevel 1 (
   echo.
   echo The build failed. The messages above say why.

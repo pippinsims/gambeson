@@ -15,68 +15,80 @@ static volatile bool noiseOn = false;
 static volatile uint32_t noiseBits = 0xACE1u;
 
 // Sets the buzzer pin randomly high or low every NOISE_RATE_US
-static void IRAM_ATTR onNoiseTimer() {
-  if (!noiseOn) return;
-  noiseBits ^= noiseBits << 13;
-  noiseBits ^= noiseBits >> 17;
-  noiseBits ^= noiseBits << 5;
-  gpio_set_level((gpio_num_t)BUZZER_PIN, noiseBits & 1);
+static void IRAM_ATTR onNoiseTimer()
+{
+    if(!noiseOn) return;
+    noiseBits ^= noiseBits << 13;
+    noiseBits ^= noiseBits >> 17;
+    noiseBits ^= noiseBits << 5;
+    gpio_set_level((gpio_num_t)BUZZER_PIN, noiseBits & 1);
 }
 
-void hardwareSetup() {
-  for (int i = 0; i < NUM_BUTTONS; i++) pinMode(BUTTON_PINS[i], INPUT_PULLUP);
-  pinMode(BUZZER_PIN, OUTPUT);
-  noiseTimer = timerBegin(1000000);
-  timerAttachInterrupt(noiseTimer, &onNoiseTimer);
-  timerAlarm(noiseTimer, NOISE_RATE_US, true, 0);
-  strip.begin();
-  strip.setBrightness(BRIGHTNESS);
-  strip.show();
+void hardwareSetup()
+{
+    for (int i = 0; i < NUM_BUTTONS; i++) pinMode(BUTTON_PINS[i], INPUT_PULLUP);
+    pinMode(BUZZER_PIN, OUTPUT);
+    noiseTimer = timerBegin(1000000);
+    timerAttachInterrupt(noiseTimer, &onNoiseTimer);
+    timerAlarm(noiseTimer, NOISE_RATE_US, true, 0);
+    strip.begin();
+    strip.setBrightness(BRIGHTNESS);
+    strip.show();
 }
 
-void readButtons(void (*onChange)(int button, bool down)) {
-  unsigned long now = millis();
-  for (int i = 0; i < NUM_BUTTONS; i++) {
-    bool reading = (digitalRead(BUTTON_PINS[i]) == LOW);
-    if (reading != lastReading[i]) {
-      lastChange[i] = now;
-      lastReading[i] = reading;
-    }
-    if (now - lastChange[i] > DEBOUNCE_MS && reading != held[i]) {
-      held[i] = reading;
-      onChange(i, reading);
-    }
-  }
+// A press reads LOW (the buttons pull the pin to ground). It counts once it's held steady
+// for DEBOUNCE_MS.
+static void readButton(int i, unsigned long now, void (*onChange)(int button, bool down))
+{
+    bool reading = digitalRead(BUTTON_PINS[i]) == LOW;
+    if(reading != lastReading[i]) lastChange[i] = now;
+    lastReading[i] = reading;
+    if(now - lastChange[i] <= DEBOUNCE_MS || reading == held[i]) return;
+    held[i] = reading;
+    onChange(i, reading);
 }
 
-// Where (x, y) is on the LED strip
-static int XY(int x, int y) {
-  x = WIDTH - 1 - x;                      // screen is mounted rotated 180°
-  y = HEIGHT - 1 - y;
-  if (y % 2 == 1) return y * WIDTH + x;
-  return y * WIDTH + (WIDTH - 1 - x);
+void readButtons(void (*onChange)(int button, bool down))
+{
+    unsigned long now = millis();
+    for (int i = 0; i < NUM_BUTTONS; i++) readButton(i, now, onChange);
 }
 
-void showPixels(const uint32_t pixels[CELL_SIZE]) {
-  for (int y = 0; y < HEIGHT; y++) {
-    for (int x = 0; x < WIDTH; x++) strip.setPixelColor(XY(x, y), pixels[y * WIDTH + x]);
-  }
-  strip.show();
+// Where (x, y) is on the LED strip: one chain, snaking row by row, with the screen
+// mounted rotated 180 degrees
+static int XY(int x, int y)
+{
+    x = WIDTH - 1 - x;
+    y = HEIGHT - 1 - y;
+    return y % 2 == 1 ? y * WIDTH + x : y * WIDTH + (WIDTH - 1 - x);
 }
 
-void setBuzzer(int sound) {
-  if (sound == buzzer) return;
-  buzzer = sound;
-  if (noiseOn) {
+void showPixels(const uint32_t pixels[CELL_SIZE])
+{
+    for (int y = 0; y < HEIGHT; y++) for (int x = 0; x < WIDTH; x++) strip.setPixelColor(XY(x, y), pixels[y * WIDTH + x]);
+    strip.show();
+}
+
+static void stopNoise()
+{
     noiseOn = false;
     gpio_set_level((gpio_num_t)BUZZER_PIN, 0);
-  }
-  noTone(BUZZER_PIN);
-  if (sound == NOISE) {
-    delay(1);                             // let tone() fully release the pin
+}
+
+// delay(1) lets tone() fully release the pin first
+static void startNoise()
+{
+    delay(1);
     pinMode(BUZZER_PIN, OUTPUT);
     noiseOn = true;
-  } else if (sound > 0) {
-    tone(BUZZER_PIN, sound);
-  }
+}
+
+void setBuzzer(int sound)
+{
+    if(sound == buzzer) return;
+    buzzer = sound;
+    if(noiseOn) stopNoise();
+    noTone(BUZZER_PIN);
+    if(sound == NOISE) startNoise();
+    else if(sound > 0) tone(BUZZER_PIN, sound);
 }

@@ -28,32 +28,32 @@ void noTone(uint8_t pin);
 
 class Print {
 public:
-  virtual ~Print() {}
-  virtual size_t write(uint8_t c) = 0;
-  virtual size_t write(const uint8_t* buffer, size_t size) = 0;
-  size_t print(const char* s) { return write((const uint8_t*)s, strlen(s)); }
-  size_t printf(const char* format, ...);
+    virtual ~Print() {}
+    virtual size_t write(uint8_t c) = 0;
+    virtual size_t write(const uint8_t* buffer, size_t size) = 0;
+    size_t print(const char* s) { return write((const uint8_t*)s, strlen(s)); }
+    size_t printf(const char* format, ...);
 };
 
 class Stream : public Print {
 public:
-  virtual int available() = 0;
-  virtual int read() = 0;
+    virtual int available() = 0;
+    virtual int read() = 0;
 };
 
 class String {
-  char buf[64];
+    char buf[64];
 public:
-  String(const char* s = "") { snprintf(buf, sizeof buf, "%s", s); }
-  const char* c_str() const { return buf; }
+    String(const char* s = "") { snprintf(buf, sizeof buf, "%s", s); }
+    const char* c_str() const { return buf; }
 };
 
 class HardwareSerial : public Stream {
 public:
-  void begin(unsigned long baud);
-  size_t write(uint8_t c) override;
-  size_t write(const uint8_t* b, size_t n) override;
-  int available() override { return 0; }
-  int read() override { return -1; }
+    void begin(unsigned long baud);
+    size_t write(uint8_t c) override;
+    size_t write(const uint8_t* b, size_t n) override;
+    int available() override { return 0; }
+    int read() override { return -1; }
 };
 extern HardwareSerial Serial;

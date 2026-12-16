@@ -10,7 +10,8 @@ Upload a zip of the whole project folder (with this file in it), and ask Claude 
 
 1. Read `NOTES.md` and `tests/README.md`.
 2. Run `python3 tests/run_all.py` before changing anything, so you both know it starts from "everything passes".
-   Also `python3 tests/world/run.py` (levels, gates, switches; not part of run_all.py yet).
+
+Put `tests/` and the `PlayOnComputer` files in the zip too: without them, a lot can't be tested.
 
 Memory isn't turned on for this account, so nothing carries over between chats except what's in the zip.
 
@@ -72,6 +73,17 @@ Nothing has been built yet: everything so far has run in the simulator.
 - **`pixel_game/`** is the Arduino sketch. Arduino compiles every file in the folder, so
   never put anything else in it. In particular, keep the old `dot_move.ino`, `pixel_screen.ino`
   and `screen_test.ino` out.
+- **The game is in parts** (it was one 3,500-line game.cpp until this round). `game.cpp` is what
+  the sketch calls (`game.h`), each frame, and the world (levels, rooms, spawning, gates, piles);
+  `world.h` is what the parts share (types, state, and each part's functions that the others
+  use), with a list of the parts at its top: `input.cpp`, `player.cpp`, `enemies.cpp`,
+  `walls.cpp`, `hunter.cpp`, `shots.cpp`, `screens.cpp`, `draw.cpp`. Everything is in `namespace
+  game`, so no name can clash with the ESP32's libraries, and `static` marks what only its own
+  file uses. A new part needs a line in `tests/game/whole_game.h` (the tests' build says so if
+  it's missing); PlayOnComputer and the tests build every `.cpp` in the folder, like Arduino.
+- **What's shared, and what isn't:** only `game.cpp` uses `LEVELS` (so the level data is stored
+  once), and the sounds and `PICKUPS` are `inline` (one copy each, however many files use them).
+  `MAX_PILES` stays in game.cpp because the Level Maker reads it there.
 - **Who runs the game:** whichever machine makes the WiFi network runs the game, and every
   other machine is a client.
   - When the ESP32 turns on, it looks for "Gambeson Multiplayer Network" (password
@@ -272,7 +284,7 @@ Nothing has been built yet: everything so far has run in the simulator.
   instant are one attack (a BLAST and LIGHTNING together both count), and other players'
   attacks count as usual.
 - How it can be killed, and what it costs you: `tests/game/hunter_kills.cpp` plays each way
-  out (see tests/README.md). Last measured (7 health): trading sword hits, 1.3 s for 4 of your
+  out (see tests/README.md). Last measured (7 health): trading sword hits, 1.6 s for 4 of your
   health; BLAST, 2.6 s for 7; volleys, 2.7 s for 7; sword + BLAST, 2.7 s for 7; pinning it with
   an AEGIS shield, 3.7 s for 6. It wins first blood every time now. It survives a sword-only
   player backed into a corner (it shoots from range), reflecting alone (it dodges), BLAST from a
@@ -306,13 +318,35 @@ Nothing has been built yet: everything so far has run in the simulator.
 - `P` shoots along the exact pixel line to you, at any slope, with line of sight along that
   line. Hit its shot while you're standing in its path, and it goes back along the line.
 
-**Shared pieces of `game.cpp`** (use these rather than writing the same thing again):
+**Time in the game** (`since()` and `due()`, in world.h): every timer holds a `millis()` time, read one of two ways. `since(t)` is
+how long ago `t` was, for when something happened (`pressedAt`, `hurtAt`, a swing's `start`).
+`due(t)` is whether `t` has come, for when something will happen (`nextStep`, `nextFrame`).
+Both keep working when `millis()` wraps round to 0 (every 49.7 days); comparing two times with
+`<` or `>` doesn't, so compare `since()`s instead.
+
+**Shared pieces of the game** (use these rather than writing the same thing again):
+`Swing` and `landSquares()` are a melee attack landing one square at a time (your sword, `b`'s
+sweep); `Glint` and `stepGlint()` are a diagonal crossing the screen (emerald, and `p`'s four);
+`ENEMY_TURNS` is how often each enemy acts and what it does (a new enemy is one line);
+`Bits<N>` is a list of yes-or-no answers, one bit each;
 `nextSquare()` is one step that way, into the next room off an edge (players, `b`, pushes);
 `bareFloor()` is where an enemy may step or be pushed; `nearestFreeSquare()` is where players
 join and piles land (by walking); `enterLevel()` is everything that happens coming into a level;
-`damageTile()` hurts whatever has health on a square (enemies and `o`); `ItemSet` is a set of
-`9`s and `8`s; `silverNow()` is an enemy nothing can push or hurt right now; `shove()`
-is what a shield does to whatever it's pointed at.
+`damageTile()` hurts whatever has health on a square (enemies and `o`); `ItemSet` (a `Bits`) is a
+set of `9`s and `8`s; `silverNow()` is an enemy nothing can push or hurt right now; `shove()`
+is what a shield does to whatever it's pointed at; `inSight()` is every shooter's line of sight,
+straight or slanted; `linedUp()` and `fireWays()` are who's lined up with a square and a shot each
+way (`e`, `h`, `H`, `b`, `z`); `shotAhead()` is where a shot will be (b dodging, reflecting `P`'s
+shots); `scaled()` dims a color (fire, ghost mode, a worn shield); `removeEnemy()` is an enemy
+killed, crushed or swept away; `play()` and `playIn()` play a sound to one player, or a room;
+`findPlayer(test)` is the first player who passes a test (who's on a square, whose shield is
+there, anyone in a room...); `putAt()` puts a player or a `b` on a square; `beside()` is the
+square next to one, that way; `showTitle()` is the title or death screen; `moveOrTurn()` is a
+moving wall (or `b`'s copy of one) going on or turning back; `drawColumn()` draws one column of
+a letter (text screens and the health number).
+Named delays: `HUNTER_SHOT_MS` and `GUARD_SHOT_MS` (how long after a step `b` and a red `H`
+shoot), and `HUNTER_WAIT_MS` (how soon a blocked `b` looks again: it used to share
+`HUNTER_DASH_MS`). Each was written out in several places before.
 
 **Levels and gates**
 
@@ -393,10 +427,12 @@ stretches the picture and redraws once you stop, which fixed the lag at 31%.
 - **An ESP32 joining a network:** tested only with a simulator acting as the ESP32.
 - **The Windows icon cache** may keep showing the old `gLevelMaker.exe` icon after a rebuild.
 - **Gate cyan `(0, 255, 255)` is close to player 1's light blue `(0, 200, 255)`:** check on the LEDs.
-- **The levels tests** (`tests/world/`) were written without the rest of `tests/` or `simulator/`
-  (they weren't in the zip), so they use their own stand-ins for Arduino and tkinter (the
-  Level Maker's window is driven through the stand-in: its logic is tested, not its looks).
-  Hook them into run_all.py, and check the old tests still pass with the new level.h format.
+- **The Level Maker's old suite** (`tests/levelmaker/`) is skipped by run_all.py: its stand-in
+  tkinter is older than `levelmaker.py` and stops at the first menu. `tests/world/` tests the Level
+  Maker's worlds, export and window meanwhile, with its own newer stand-in. Bring them together
+  when we work on the Level Maker.
+- **`tests/` is bigger than it needs to be:** two Arduino stand-ins (`game/include`, `world`), two
+  tkinter stand-ins, and `__pycache__` folders.
 - **Ideas mentioned, not done:**
   - Let the ESP32 join your home WiFi instead of the hotspot. It would need your WiFi
     details, and a way to find the host.
@@ -409,6 +445,21 @@ stretches the picture and redraws once you stop, which fixed the lag at 31%.
 - **Explanations first:** what was found, what was changed and why, what wasn't tested,
   in plain language.
 - **Each round ends with exactly which files changed,** and where they go.
+- **Indentation:** 4 spaces, in every language (the Level Maker's export writes 4 too).
+- **Your style** (in every C++ file of the sketch; `tests/style/style_check.py` checks the first three,
+  and run_all.py runs it):
+  - Small functions: at most 15 lines inside the braces (most are under 10). Break a function up
+    rather than let it grow.
+  - No comments inside functions. A function's comment goes above it, and says what isn't obvious
+    from its name and its code. Something truly odd can say so there too.
+  - A function's opening brace goes on the line under its header, unless the whole function is
+    one line: `int f(int x) { return x; }`.
+  - A loop or `if` with one statement goes without braces, on one line, and they can combine:
+    `for (...) if (...) thing;`. Only where it doesn't change the logic (watch out for `else`).
+  - After breaking things down, look again for pieces that now do the same thing, and combine them.
+  - Not done yet: the browser page's JavaScript in `web_page.h` (the style check skips it).
+- **No luck in tests:** a check that depends on a random roll sets `testDice` (see
+  tests/README.md). After changing tests, try a few hundred seeds.
 - **Lessons from the past:**
   - **Names:** avoid file names that match ESP32 library files (like `network.h`, `config.h`
     or `client.h`). On Windows they collide.

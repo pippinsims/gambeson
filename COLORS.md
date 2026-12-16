@@ -82,7 +82,7 @@ blue-green and keeps the two shades and the glint easy to tell apart.
 - **Fire flicker** (fire `f`, `p`'s purple fire, ghost fire): every square has its own
   brightness level, from 0 to 40, which wanders by up to 10 each frame (every 12 ms). If it
   hits 0 it jumps to 10, and if it hits 40 it jumps to 30, so it stays between 1 and 39. The
-  color shown is the base color times level/40 (`dim()` in game.cpp).
+  color shown is the base color times level/40 (`dim()` in draw.cpp).
 - **Emerald shimmer:** each emerald square swaps between `COLOR_EMERALD` and
   `COLOR_EMERALD_DARK` on its own, every 0.5 to 1 second.
 - **Emerald glint:** every `GLINT_EVERY_MS` (3 s), a diagonal of `COLOR_GLINT` sweeps from
