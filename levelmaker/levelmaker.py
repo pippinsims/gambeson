@@ -26,6 +26,7 @@ import os
 import random
 import re
 import shutil
+import string
 import struct
 import subprocess
 import sys
@@ -44,7 +45,17 @@ ZOOM_SETTLE_MS = 150     # while zooming, the picture just stretches; it's redra
 METER_BAR_PX = 220       # how long the capacity tab's bars are
 BUTTON = 24              # every button is a square this many pixels across (its raised edge included): the letter buttons' size
 ZOOM_FIT_CELLS = 10
+WORLD_BOX = 64           # the world view: each level's square, in pixels...
+WORLD_STEP = 128         # ...how far apart the grid spots they sit on are...
+WORLD_GAP = 24           # ...and the space around them all
+GATE_LINE = '#22c8c8'    # the lines between levels joined by a gate
+LINES_PER_SIDE = 4       # the world view draws a line for each gate square, up to this many on each side of its number
+GATE_MAP = (260, 220)    # the gate popup: each level's little map, in pixels...
+GATE_MAP_GAP = 90        # ...and the space between the two, where the arrows cross
+SORTED_PAIRS_PER_ROW = 2   # the alphabetical toolbar: capital and lowercase pairs across (1 = two columns, but very tall)
 EMPTY = 'n'
+GATES = '123456'         # the gate blocks (NUM_GATES in level.h)
+STARTS = 'uU'            # player starts: at most one in a level
 DELETE = 'delete'        # the delete tool (not a map character)
 TEST = 'test'            # the test tool (not a map character)
 UNDO_STEPS = 10
@@ -57,7 +68,11 @@ FONT = ('Consolas', 11, 'bold')
 # Every map character, in toolbar order, with its tooltip (see pixel_game/level.h)
 TILES = [
     ('n', 'Empty floor. Shown blank in the editor.'),
-    ('u', 'Player start. Everyone joins next to it. Only one per level.'),
+    ('u', 'Player start. Everyone joins next to it. One start (u or U) per level, and the first level needs one. '
+          'In a level you come into by a gate, you respawn at that gate until someone finds the room with the u; '
+          'from then on, here.'),
+    ('U', 'Universal start. Like u, but you always respawn here, and every gate into this level leads here too '
+          '(so a u in the same level would mean nothing). One start (u or U) per level.'),
     ('w', 'Wall. Emerald green, with a shimmer and a glint.'),
     ('s', 'Secret wall. Looks like a wall, but breaks when you melee it.'),
     ('z', 'Laser wall. An emerald wall that keeps firing in every open direction.'),
@@ -86,6 +101,11 @@ TILES = [
           'shots hurt it. It never sees players in ghost mode.'),
     ('d', 'Key. Blinking orange. Each one opens one key door.'),
     ('D', 'Key door. Solid orange. Walk into it with a key to open it and go through.'),
+    ('o', 'Shot door. Looks exactly like a key door, but three of your shots break it, for good. Your sword and enemies\' '
+          'shots don\'t.'),
+    ('q', 'Switch. Blinking green. Hit it or shoot it, and it turns blue for one whole blink (half a second).'),
+    ('Q', 'Switch door. Solid green. Open only while every q in its cell is blue at once. When it closes, anyone '
+          'standing in it dies.'),
     ('9', 'Power-up. Blinking pink. When you place one, you pick which power-up it gives. '
           'The small letters under it show which.'),
     ('8', 'Sword upgrade. Blinking white. 1st: your swing spins to all four sides. 2nd: all eight squares.'),
@@ -94,7 +114,10 @@ TILES = [
     ('X', 'Phasing wall, left and right. Starts right, passes through walls, bounces off edges.'),
     ('Y', 'Phasing wall, up and down. Starts up, passes through walls, bounces off edges.'),
 ] + [(door, f'Door {door}. Yellow. Opened by stepping on button {door.lower()} in the same cell.') for door in 'IJKLM'] \
-  + [(btn, f'Button {btn}. Blinking yellow. Stepping on it opens every {btn.upper()} door in its cell.') for btn in 'ijklm']
+  + [(btn, f'Button {btn}. Blinking yellow. Stepping on it opens every {btn.upper()} door in its cell.') for btn in 'ijklm'] \
+  + [(gate, f'Gate {gate}. Solid cyan. Walk into it, and everyone is asked whether to go through; once they all agree, '
+            f'everyone goes to gate {gate} of the level it leads to, which leads back here. Placing one asks which level '
+            f'(or makes a new one). One {gate} per level.') for gate in GATES]
 
 # Editor colors, for dark mode (the default) and light mode
 THEMES = {
@@ -309,52 +332,247 @@ class Preview:
 
 
 # =====================================================================
-# Levels
-#   cells:  {(cell x, cell y): list of 81 characters, row by row}
-#   powers: {(cell x, cell y, square): power-up name} for every '9'
+# Levels and the world
+#   A world is a list of levels. The game starts in the first one, level A. Each has:
+#     cells:  {(cell x, cell y): list of 81 characters, row by row}
+#     powers: {(cell x, cell y, square): power-up name} for every '9'
+#     gates:  {gate ('1' to '6'): the level (by number) it joins this one to}. Always both ways:
+#             if A's '1' joins B, B's '1' joins A. No two gates join the same two levels.
+#     exits:  {(cell x, cell y, square) of a gate: the square of that gate it leads to, in the
+#             level the gate joins}. Every gate square has one, always (see repair_exits).
+#     spot:   where its square is in the world view, in the world view's grid
 # =====================================================================
 def blank_cell():
     return [EMPTY] * (SIZE * SIZE)
 
 
+class Level:
+    def __init__(self, cells=None, powers=None, gates=None, spot=(0, 0), exits=None):
+        self.cells = {} if cells is None else cells
+        self.powers = {} if powers is None else powers
+        self.gates = {} if gates is None else gates
+        self.exits = {} if exits is None else exits
+        self.spot = spot
+
+    def copy(self):
+        return Level({key: list(squares) for key, squares in self.cells.items()}, dict(self.powers), dict(self.gates),
+                     self.spot, dict(self.exits))
+
+    def find(self, chars):
+        """Every (cell x, cell y, square) holding any of these characters, top to bottom, then left to right."""
+        return [(cx, cy, i) for cx, cy in sorted_cells(self.cells) for i, c in enumerate(self.cells[(cx, cy)]) if c in chars]
+
+    def at(self, square):
+        """The character on (cell x, cell y, square), or None if there's no such cell."""
+        cell = self.cells.get(square[:2])
+        return cell[square[2]] if cell else None
+
+
+def level_name(number):
+    """A level's name, from its number: 0 is A, 25 is Z, 26 is AA, 27 is AB..."""
+    name, number = '', number + 1
+    while number:
+        number, letter = divmod(number - 1, 26)
+        name = chr(ord('A') + letter) + name
+    return name
+
+
+def level_number(name):
+    """The other way round: A is 0, AA is 26."""
+    number = 0
+    for letter in name:
+        number = number * 26 + ord(letter) - ord('A') + 1
+    return number - 1
+
+
+def link(levels, a, gate, b):
+    """Joins levels a and b by this gate number, both ways."""
+    levels[a].gates[gate] = b
+    levels[b].gates[gate] = a
+
+
+def levels_free_for(levels, number, gate):
+    """The levels this gate number (in level 'number') could join: every other level that this gate
+    number doesn't join to another, and that no gate number joins to this one already."""
+    return [k for k, level in enumerate(levels) if k != number and gate not in level.gates
+            and number not in level.gates.values() and not level.find(gate)]
+
+
+def repair_exits(levels):
+    """Makes every gate square lead somewhere: one whose exit is missing, or no longer a square of its
+    gate in the level it joins, leads to the first square of that gate there instead. Returns the
+    squares it changed, as (level, square)."""
+    changed = []
+    for k, level in enumerate(levels):
+        for square in level.find(GATES):
+            gate, to = level.at(square), level.gates.get(level.at(square))
+            if to is None:
+                continue                         # (a gate number joining nothing: see level_problems)
+            there = levels[to].find(gate)
+            if there and levels[to].at(level.exits.get(square, (0, 0, -1))) != gate:
+                level.exits[square] = there[0]
+                changed.append((k, square))
+        for square in [s for s in level.exits if level.at(s) not in tuple(GATES)]:
+            del level.exits[square]              # (the gate's gone from there)
+    return changed
+
+
+def remove_gate(levels, a, square):
+    """Takes one gate square out of level a. Gate squares in the other level that led to it lead to
+    another square of that gate here instead; if it was the last one, the gate no longer joins the two
+    levels, and its squares there go too. Returns the squares changed there, as (level, square, removed)."""
+    level = levels[a]
+    gate, b = level.at(square), level.gates.get(level.at(square))
+    level.cells[square[:2]][square[2]] = EMPTY
+    level.exits.pop(square, None)
+    if b is None:
+        return []
+    if level.find(gate):
+        return [(b, there, False) for b, there in repair_exits(levels)]
+    gone = levels[b].find(gate)
+    for there in gone:
+        levels[b].cells[there[:2]][there[2]] = EMPTY
+        levels[b].exits.pop(there, None)
+    del level.gates[gate], levels[b].gates[gate]
+    return [(b, there, True) for there in gone]
+
+
+def delete_level(levels, number):
+    """Removes a level, and the squares in other levels of every gate that joined them to it. The levels
+    after it move up one, so they're named one letter earlier."""
+    for gate, b in list(levels[number].gates.items()):
+        for there in levels[b].find(gate):
+            levels[b].cells[there[:2]][there[2]] = EMPTY
+            levels[b].exits.pop(there, None)
+        del levels[b].gates[gate]
+    del levels[number]
+    for level in levels:
+        level.gates = {gate: to - (to > number) for gate, to in level.gates.items()}
+
+
+def gate_spot(level):
+    """Where to put a gate in a level, when it's made from the other end: the empty square nearest the
+    middle of its start's cell (or its first cell), away from the edges if it can, so it doesn't block
+    a doorway. Makes a new cell beside the first one if there's no empty square at all."""
+    starts = level.find(STARTS)
+    cells = sorted_cells(level.cells)
+    if starts:
+        cells.remove(starts[0][:2])
+        cells.insert(0, starts[0][:2])
+    middle = lambda i: abs(i % SIZE - SIZE // 2) + abs(i // SIZE - SIZE // 2)
+    edge = lambda i: i % SIZE in (0, SIZE - 1) or i // SIZE in (0, SIZE - 1)
+    for avoid_edges in (True, False):
+        for cx, cy in cells:
+            for i in sorted(range(SIZE * SIZE), key=middle):
+                if level.cells[(cx, cy)][i] == EMPTY and not (avoid_edges and edge(i)):
+                    return cx, cy, i
+    cx, cy = cells[0]
+    while (cx, cy) in level.cells:
+        cx += 1
+    level.cells[(cx, cy)] = blank_cell()
+    return cx, cy, SIZE * SIZE // 2
+
+
+def free_spot(levels, near):
+    """The world view's grid spot nearest 'near' that no level is on (right of it first, then below, above, left)."""
+    taken = {level.spot for level in levels}
+    x, y = near
+    for distance in range(1, len(levels) + 2):
+        ring = [(x + dx, y + dy) for dy in range(-distance, distance + 1) for dx in range(-distance, distance + 1)
+                if max(abs(dx), abs(dy)) == distance]
+        ring.sort(key=lambda s: (abs(s[0] - x) + abs(s[1] - y), (s[0] < x, s[1] < y, s[1] > y)))
+        for s in ring:
+            if s not in taken:
+                return s
+    return x + len(levels) + 1, y
+
+
 def read_level(path):
-    """Reads a .level file: 'cell X Y' and its 9 rows for each cell, and
-    'power CELLX CELLY X Y NAME' for each 9."""
-    cells, powers, key = {}, {}, None
+    """Reads a .level file, which holds a whole world: for each level, 'level NAME X Y' (where it is in
+    the world view), then 'cell X Y' and its 9 rows for each cell, 'power CELLX CELLY X Y NAME' for each
+    9, and 'exit CELLX CELLY X Y  CELLX CELLY X Y' for each gate square (the square it leads to, in the
+    level its gate joins). At the end, 'gate G NAME NAME' for each gate number that joins two levels.
+    A file from before there were levels (no 'level' lines) is one level, A. Gate squares with no exit
+    (like in files from before exits) get one (see repair_exits)."""
+    levels, level, key, gates = [], None, None, []
+    name = os.path.basename(path)
     with open(path, encoding='utf-8') as f:
         for number, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
+            new_level = re.fullmatch(r'level\s+([A-Z]+)\s+(-?\d+)\s+(-?\d+)', line)
+            gate = re.fullmatch(r'gate\s+([' + GATES + r'])\s+([A-Z]+)\s+([A-Z]+)', line)
+            two_numbers = re.fullmatch(r'gate\s+([A-Z]+)\s+([' + GATES + r'])\s+([A-Z]+)\s+([' + GATES + r'])', line)
+            exit_ = re.fullmatch(r'exit' + r'\s+(-?\d+)' * 8, line)
             cell = re.fullmatch(r'cell\s+(-?\d+)\s+(-?\d+)', line)
             power = re.fullmatch(r'power\s+(-?\d+)\s+(-?\d+)\s+(\d)\s+(\d)\s+(\w+)', line)
-            if cell:
-                key = (int(cell.group(1)), int(cell.group(2)))
-                cells[key] = []
-            elif power:
-                cx, cy, x, y = (int(power.group(n)) for n in range(1, 5))
-                powers[(cx, cy, y * SIZE + x)] = power.group(5)
-            elif key is not None and len(line) == SIZE and len(cells[key]) < SIZE * SIZE:
-                cells[key].extend(line)
+            row = len(line) == SIZE and ' ' not in line
+            if new_level:
+                if level_number(new_level.group(1)) != len(levels):
+                    raise ValueError(f'line {number} of {name}: the levels must be in order, starting with A')
+                level, key = Level(spot=(int(new_level.group(2)), int(new_level.group(3)))), None
+                levels.append(level)
+            elif gate or two_numbers:
+                if two_numbers and two_numbers.group(2) != two_numbers.group(4):
+                    raise ValueError(f'line {number} of {name}: a gate joins two levels by one number now (like "gate 1 A B"), '
+                                     'not two different numbers')
+                g, a, b = (gate.groups() if gate else (two_numbers.group(2), two_numbers.group(1), two_numbers.group(3)))
+                gates.append((number, g, level_number(a), level_number(b)))
+            elif cell or power or row or exit_:
+                if level is None:                    # (a file from before levels: it's all level A)
+                    level = Level()
+                    levels.append(level)
+                if cell:
+                    key = (int(cell.group(1)), int(cell.group(2)))
+                    level.cells[key] = []
+                elif power:
+                    cx, cy, x, y = (int(power.group(n)) for n in range(1, 5))
+                    level.powers[(cx, cy, y * SIZE + x)] = power.group(5)
+                elif exit_:
+                    cx, cy, x, y, tx, ty, ux, uy = (int(n) for n in exit_.groups())
+                    level.exits[(cx, cy, y * SIZE + x)] = (tx, ty, uy * SIZE + ux)
+                elif key is not None and len(level.cells[key]) < SIZE * SIZE:
+                    level.cells[key].extend(line)
+                else:
+                    raise ValueError(f'line {number} of {name} is a row with no cell for it')
             else:
-                raise ValueError(f'line {number} of {os.path.basename(path)} is not a cell, a 9-character row, or a power-up')
-    for (x, y), squares in cells.items():
-        if len(squares) != SIZE * SIZE:
-            raise ValueError(f'cell ({x}, {y}) needs exactly {SIZE} rows')
-    return cells, powers
+                raise ValueError(f'line {number} of {name} is not a level, a cell, a 9-character row, '
+                                 'a power-up, an exit, or a gate')
+    for k, level in enumerate(levels):
+        for (x, y), squares in level.cells.items():
+            if len(squares) != SIZE * SIZE:
+                raise ValueError(f'cell ({x}, {y}) in level {level_name(k)} needs exactly {SIZE} rows')
+    for number, gate, a, b in gates:
+        if not (0 <= a < len(levels) and 0 <= b < len(levels)) or a == b:
+            raise ValueError(f'line {number} of {name}: gate {gate} needs two different levels that are in the file')
+        if gate in levels[a].gates or gate in levels[b].gates or b in levels[a].gates.values():
+            raise ValueError(f'line {number} of {name}: a gate number joins a level to one other, and two levels '
+                             'are joined by one number')
+        link(levels, a, gate, b)
+    repair_exits(levels)
+    return levels or [Level()]
 
 
 def sorted_cells(cells):
-    return sorted(cells, key=lambda c: (c[1], c[0]))          # top to bottom, then left to right
+    return sorted(cells, key=lambda c: (c[1], c[0]))          # top to bottom, then left to right (as level.h needs)
 
 
-def write_level(path, cells, powers):
-    lines = ['# Gambeson level, made with Gambeson Level Maker']
-    for x, y in sorted_cells(cells):
-        lines.append(f'cell {x} {y}')
-        lines += [''.join(cells[(x, y)][r * SIZE:(r + 1) * SIZE]) for r in range(SIZE)]
-    for (cx, cy, i), name in sorted(powers.items()):
-        lines.append(f'power {cx} {cy} {i % SIZE} {i // SIZE} {name}')
+def write_level(path, levels):
+    lines = ['# Gambeson world, made with Gambeson Level Maker']
+    for k, level in enumerate(levels):
+        lines.append(f'level {level_name(k)} {level.spot[0]} {level.spot[1]}')
+        for x, y in sorted_cells(level.cells):
+            lines.append(f'cell {x} {y}')
+            lines += [''.join(level.cells[(x, y)][r * SIZE:(r + 1) * SIZE]) for r in range(SIZE)]
+        for (cx, cy, i), name in sorted(level.powers.items()):
+            lines.append(f'power {cx} {cy} {i % SIZE} {i // SIZE} {name}')
+        for (cx, cy, i), (tx, ty, j) in sorted(level.exits.items()):
+            lines.append(f'exit {cx} {cy} {i % SIZE} {i // SIZE}  {tx} {ty} {j % SIZE} {j // SIZE}')
+    for k, level in enumerate(levels):
+        for gate, to in sorted(level.gates.items()):
+            if k < to:                               # (each once, though it goes both ways)
+                lines.append(f'gate {gate} {level_name(k)} {level_name(to)}')
     with open(path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
 
@@ -370,44 +588,81 @@ def read_power_kinds(header=None):
     return re.findall(r'POWER_(\w+),\s*//\s*(.*)', enum.group(1)) if enum else []
 
 
-def level_problems(cells, powers, kinds):
-    """Anything that would stop the level from working in the game."""
-    if not cells:
-        return 'The level has no cells.'
-    starts = sum(squares.count('u') for squares in cells.values())
-    if starts != 1:
-        return f'The level needs exactly one player start (u). It has {starts}.'
+def level_problems(levels, kinds):
+    """Anything that would stop the world from working in the game, or None."""
     names = {name for name, _ in kinds}
-    for (cx, cy), squares in cells.items():
-        for i, char in enumerate(squares):
-            name = powers.get((cx, cy, i))
-            if char == '9' and name not in names:
-                where = f'The 9 in cell ({cx}, {cy}) at square ({i % SIZE}, {i // SIZE})'
-                return f'{where} has no power-up chosen.' if name is None else f'{where} gives {name}, which level.h doesn\'t have.'
+    for k, level in enumerate(levels):
+        called = 'The level' if len(levels) == 1 else f'Level {level_name(k)}'
+        within = '' if len(levels) == 1 else f' of level {level_name(k)}'
+        if not level.cells:
+            return f'{called} has no cells.'
+        starts = level.find(STARTS)
+        if k == 0 and not starts:
+            return f'{called} needs a player start (u or U): it\'s where the game begins.'
+        if len(starts) > 1:
+            return f'{called} has {len(starts)} player starts (u and U). It can only have one.'
+        for gate in GATES:                         # (the Level Maker never makes these: a file someone edited could)
+            squares, to = level.find(gate), level.gates.get(gate)
+            if squares and to is None:
+                return f'Gate {gate}{within or " in the level"} doesn\'t lead anywhere. Click it with the {gate} tool to choose where.'
+            if to is not None and not squares:
+                return f'Gate {gate} joins levels {level_name(k)} and {level_name(to)}, but level {level_name(k)} has no {gate}. Place one.'
+            for square in squares if to is not None else []:
+                if levels[to].at(level.exits.get(square, (0, 0, -1))) != gate:
+                    return (f'The {gate} in cell ({square[0]}, {square[1]}){within} at square ({square[2] % SIZE}, '
+                            f'{square[2] // SIZE}) doesn\'t lead to a {gate} in level {level_name(to)}.')
+        for (cx, cy), squares in level.cells.items():
+            for i, char in enumerate(squares):
+                name = level.powers.get((cx, cy, i))
+                if char == '9' and name not in names:
+                    where = f'The 9 in cell ({cx}, {cy}){within} at square ({i % SIZE}, {i // SIZE})'
+                    return f'{where} has no power-up chosen.' if name is None else f'{where} gives {name}, which level.h doesn\'t have.'
+        pickups = len(level.find('98'))
+        if pickups > MAX_PICKUPS:
+            return f'{called} has {pickups} 9s and 8s. A level can have up to {MAX_PICKUPS}.'
     return None
 
 
-def to_cpp(cells, powers):
-    """The level as the C++ for level.h: the LEVEL rooms, and the POWER_UPS list."""
-    lines = ['constexpr Cell LEVEL[] = {']
-    for x, y in sorted_cells(cells):
-        lines.append(f'  {{{x}, {y},')
-        for r in range(SIZE):
-            row = ''.join(cells[(x, y)][r * SIZE:(r + 1) * SIZE])
-            lines.append(f'    "{row}"' + ('},' if r == SIZE - 1 else ''))
-    lines += ['};', '', "// Which power-up each '9' gives: {cell x, cell y, square x, square y, power-up}",
-              'const PowerUpSpot POWER_UPS[] = {']
-    spots = [(cx, cy, i, name) for (cx, cy, i), name in sorted(powers.items())
-             if (cx, cy) in cells and cells[(cx, cy)][i] == '9']
-    for cx, cy, i, name in spots:
-        lines.append(f'  {{{cx}, {cy}, {i % SIZE}, {i // SIZE}, POWER_{name}}},')
-    if not spots:                              # C++ doesn't allow an empty list
-        lines.append('  {0, 0, -1, -1, PowerUp(0)},   // no 9s in this level')
+def to_cpp(levels):
+    """The world as the C++ for level.h: each level's rooms and power-ups, then the list of levels."""
+    lines = []
+    for k, level in enumerate(levels):
+        name = level_name(k)
+        lines += [f'// Level {name}', f'constexpr Cell ROOMS_{name}[] = {{']
+        for x, y in sorted_cells(level.cells):
+            lines.append(f'  {{{x}, {y},')
+            for r in range(SIZE):
+                row = ''.join(level.cells[(x, y)][r * SIZE:(r + 1) * SIZE])
+                lines.append(f'    "{row}"' + ('},' if r == SIZE - 1 else ''))
+        lines += ['};', "// Which power-up each '9' gives: {cell x, cell y, square x, square y, power-up}",
+                  f'constexpr PowerUpSpot POWER_UPS_{name}[] = {{']
+        spots = [(cx, cy, i, power) for (cx, cy, i), power in sorted(level.powers.items())
+                 if (cx, cy) in level.cells and level.cells[(cx, cy)][i] == '9']
+        for cx, cy, i, power in spots:
+            lines.append(f'  {{{cx}, {cy}, {i % SIZE}, {i // SIZE}, POWER_{power}}},')
+        if not spots:                              # C++ doesn't allow an empty list
+            lines.append('  {0, 0, -1, -1, PowerUp(0)},   // no 9s in this level')
+        lines += ['};', "// Where each gate square leads: {cell x, cell y, square x, square y,  the same, in the level it joins}",
+                  f'constexpr GateExit EXITS_{name}[] = {{']
+        for (cx, cy, i), (tx, ty, j) in sorted(level.exits.items()):
+            lines.append(f'  {{{cx}, {cy}, {i % SIZE}, {i // SIZE},  {tx}, {ty}, {j % SIZE}, {j // SIZE}}},')
+        if not level.exits:
+            lines.append('  {0, 0, -1, -1,  0, 0, -1, -1},   // no gates in this level')
+        lines += ['};', '']
+    lines += ["// Every level. The game starts in the first. The last list is which level each gate number joins",
+              "// ('1' first): another level, by its place in this list from 0, or -1.",
+              'constexpr Level LEVELS[] = {']
+    for k, level in enumerate(levels):
+        name = level_name(k)
+        gates = ', '.join(str(level.gates.get(gate, -1)) for gate in GATES)
+        joins = ', '.join(f'{gate} to {level_name(to)}' for gate, to in sorted(level.gates.items()))
+        lines.append(f'  {{ROOMS_{name}, lengthOf(ROOMS_{name}), POWER_UPS_{name}, lengthOf(POWER_UPS_{name}), '
+                     f'EXITS_{name}, lengthOf(EXITS_{name}), {{{gates}}}}},' + f'   // {name}' + (f': gate {joins}' if joins else ''))
     lines.append('};')
     return '\n'.join(lines) + '\n'
 
 
-def export_to_header(cells, powers, header=None):
+def export_to_header(levels, header=None):
     """Replaces the code between the LEVELMAKER markers in level.h."""
     header = header or LEVEL_H
     with open(header, encoding='utf-8') as f:
@@ -417,7 +672,7 @@ def export_to_header(cells, powers, header=None):
         raise ValueError(f'{header} is missing the "{START_MARK}" and "{END_MARK}" lines')
     after_start = text.index('\n', start) + 1
     with open(header, 'w', encoding='utf-8') as f:
-        f.write(text[:after_start] + to_cpp(cells, powers) + text[end:])
+        f.write(text[:after_start] + to_cpp(levels) + text[end:])
 
 
 # =====================================================================
@@ -582,25 +837,35 @@ def config_define(name, default, config_h=None):
 
 
 PLAYERS = config_define('MAX_PLAYERS', 6)
+found = re.search(r'const int MAX_PILES\s*=\s*(\d+)', read_file(os.path.join(SKETCH, 'game.cpp')))
+PILES = int(found.group(1)) if found else 32
+PICKUP_RAM = -(-(4 * PLAYERS + PILES) // 8)   # a bit in each player's lists (taken, carrying, and both as they
+                                              # came into the level) and in each pile
 # What things cost, measured from compiled builds (rounded up a little, to be safe).
-# Every other block is free: it just changes a character in a room already paid for.
+# Only one level is in RAM at a time, so the game keeps room for the most of each thing that
+# any one level has; but '9's and '8's (WORLDWIDE) are remembered for the whole world. Storage
+# holds every level. Every other block is free: it just changes a character in a room already paid for.
 COSTS = {
-    'room':  {'ram': 265, 'storage': 93},    # tiles, pickupId, enemyHp, and timers (+ the map, in storage)
+    'room':  {'ram': 265, 'storage': 93},    # tiles, pickupId, their health, and timers (+ the map, in storage)
     'mover': {'ram': 44, 'storage': 0},      # a Mover
-    'nine':  {'ram': 8 + 2 * PLAYERS, 'storage': 20},   # its number and where it came from, a bit in every pile,
-    'eight': {'ram': 8 + 2 * PLAYERS, 'storage': 0},    # and every player's two ticks (+ a POWER_UPS line, for 9s)
+    'nine':  {'ram': PICKUP_RAM, 'storage': 22},   # what it is, in PICKUPS (+ its line in POWER_UPS)
+    'eight': {'ram': PICKUP_RAM, 'storage': 2},
     'hunter': {'ram': 400, 'storage': 0},    # a Hunter, and a spare set of enemy timers for the room it keeps awake
-    'entrance': {'ram': 20, 'storage': 0},   # an Entrance, and b's route-planning notes for it
+    'entrance': {'ram': 20, 'storage': 0},   # an Entrance (a doorway, from one side), and b's route-planning notes for it
+    'gate': {'ram': 0, 'storage': 32},       # its line in EXITS: where it leads
+    'level': {'ram': 0, 'storage': 32},      # its line in LEVELS
 }
+WORLDWIDE = ('nine', 'eight', 'gate', 'level')
 # Before calibrating: the ESP32's WiFi and system code, plus the game's fixed variables
 # (about 1,200 bytes of them for each player: their state, enemy timers, and a connection)
 ESTIMATE = {'ram_base': 58700, 'storage_base': 1000000, 'storage_limit': STORAGE_LIMIT, 'calibrated': False, 'build_time': 0}
 
 
 def count_entrances(cells):
-    """Squares on the shared edge of two neighbouring rooms, with nothing permanent in the way on either side:
-    'b' plans its routes through these (the same count as countEntrances() in level.h)."""
-    passable = lambda t: t not in 'wzZf'
+    """Doorways: runs of squares side by side on the shared edge of two neighbouring rooms, with nothing
+    permanent in the way on either side, each counted from both rooms. 'b' plans its routes through
+    these (the same count as forEachEntrance() in level.h)."""
+    passable = lambda t: t not in 'wzZfq' + GATES
     edge = lambda side, k: (k, k * SIZE + SIZE - 1, (SIZE - 1) * SIZE + k, k * SIZE)[side]
     sides = ((0, -1), (1, 0), (0, 1), (-1, 0))
     n = 0
@@ -608,35 +873,51 @@ def count_entrances(cells):
         for side, (dx, dy) in enumerate(sides):
             other = cells.get((cx + dx, cy + dy))
             if other:
-                n += sum(1 for k in range(SIZE) if passable(room[edge(side, k)]) and passable(other[edge((side + 2) % 4, k)]))
+                run = ''.join('o' if passable(room[edge(side, k)]) and passable(other[edge((side + 2) % 4, k)]) else ' '
+                              for k in range(SIZE))
+                n += len(run.split())               # side by side ones are one doorway
     return n
 
 
 def level_counts(cells):
-    """How many of each costly thing the level has."""
+    """How many of each costly thing a level has."""
     squares = [c for room in cells.values() for c in room]
     return {'room': len(cells), 'mover': sum(squares.count(c) for c in 'xyXY'),
             'nine': squares.count('9'), 'eight': squares.count('8'), 'hunter': squares.count('b'),
-            'entrance': count_entrances(cells)}
+            'entrance': count_entrances(cells), 'gate': sum(squares.count(c) for c in GATES), 'level': 1}
 
 
-def level_usage(counts):
-    """(RAM, storage) the level itself needs, on top of the fixed amount."""
-    return tuple(sum(COSTS[thing][kind] * n for thing, n in counts.items()) for kind in ('ram', 'storage'))
+def world_usage(levels):
+    """(RAM, storage) the world itself needs, on top of the fixed amount."""
+    counts = [level_counts(level.cells) for level in levels]
+    total = {thing: sum(c[thing] for c in counts) for thing in COSTS}
+    most = {thing: max(c[thing] for c in counts) for thing in COSTS}
+    ram = sum(cost['ram'] * (total if thing in WORLDWIDE else most)[thing] for thing, cost in COSTS.items())
+    return ram, sum(cost['storage'] * total[thing] for thing, cost in COSTS.items())
 
 
-def read_header_level(header=None):
-    """The level that's in level.h right now (the one Arduino compiled), as cells."""
+def read_header_world(header=None):
+    """The world that's in level.h right now (the one Arduino compiled), as levels. Also reads
+    level.h from before there were levels (one 'LEVEL' list of rooms)."""
     text = read_file(header or LEVEL_H)
     start, end = text.find(START_MARK), text.find(END_MARK)
     if start < 0 or end < start:
         raise ValueError('level.h has no LEVELMAKER markers')
-    cells = {}
-    for x, y, rows in re.findall(r'\{(-?\d+), (-?\d+),\s*((?:"[^"]*"\s*)+)\}', text[start:end]):
-        cells[(int(x), int(y))] = list(''.join(re.findall(r'"([^"]*)"', rows)))
-    if not cells:
+    block = text[start:end]
+    levels = []
+    for rooms in re.split(r'constexpr Cell (?:ROOMS_[A-Z]+|LEVEL)\[\] = \{', block)[1:]:
+        cells = {}
+        for x, y, rows in re.findall(r'\{(-?\d+), (-?\d+),\s*((?:"[^"]*"\s*)+)\}', rooms.split('};')[0]):
+            cells[(int(x), int(y))] = list(''.join(re.findall(r'"([^"]*)"', rows)))
+        levels.append(Level(cells))
+    table = re.search(r'constexpr Level LEVELS\[\] = \{(.*?)\n\};', block, re.S)
+    for k, line in enumerate(table.group(1).strip().splitlines() if table else []):
+        joins = re.search(r'\{(-?\d+(?:,\s*-?\d+)*)\}\},', line.split('//')[0])
+        if k < len(levels) and joins:
+            levels[k].gates = {gate: int(to) for gate, to in zip(GATES, joins.group(1).split(',')) if int(to) >= 0}
+    if not levels or not all(level.cells for level in levels):
         raise ValueError('level.h has no rooms')
-    return cells
+    return levels
 
 
 def parse_arduino_output(text):
@@ -650,9 +931,9 @@ def parse_arduino_output(text):
 
 
 def calibrate(text, header=None):
-    """Works out the fixed amounts from Arduino's numbers and the level they were for."""
+    """Works out the fixed amounts from Arduino's numbers and the world they were for."""
     sketch, storage_limit, globals_ = parse_arduino_output(text)
-    ram, storage = level_usage(level_counts(read_header_level(header)))
+    ram, storage = world_usage(read_header_world(header))
     return {'ram_base': globals_ - ram, 'storage_base': sketch - storage, 'storage_limit': storage_limit,
             'calibrated': True, 'build_time': 0}
 
@@ -707,9 +988,9 @@ def partition_app_size(path):
 
 
 def calibrate_from_build(elf):
-    """The fixed amounts, from a build: what it measured, minus what its own level costs."""
+    """The fixed amounts, from a build: what it measured, minus what its own world costs."""
     folder = os.path.dirname(elf)
-    ram, storage = level_usage(level_counts(read_header_level(os.path.join(folder, 'sketch', 'level.h'))))
+    ram, storage = world_usage(read_header_world(os.path.join(folder, 'sketch', 'level.h')))
     program = elf[:-len('.elf')] + '.bin'
     storage_used = os.path.getsize(program) if os.path.exists(program) else storage + ESTIMATE['storage_base']
     return {'ram_base': elf_ram_used(elf) - ram, 'storage_base': storage_used - storage,
@@ -729,11 +1010,32 @@ def load_calibration(path=None):
 # =====================================================================
 # The test tool: play some of the level's cells right away, with a chosen player
 # =====================================================================
-def test_level(cells, powers, chosen, start):
-    """Only the chosen cells, with the player start moved to start = (cell x, cell y, square)."""
-    level = {key: [EMPTY if c == 'u' else c for c in cells[key]] for key in chosen}
-    level[start[:2]][start[2]] = 'u'
-    return level, {key: name for key, name in powers.items() if key[:2] in chosen}
+def test_world(levels, number, chosen, start):
+    """The world for a test: the chosen cells of level 'number' as its first level, with the player start
+    moved to start = (cell x, cell y, square). Then, from each level their gates join, the rooms those
+    gates lead to (and that level's U's room, where gates into it lead), so you can test going through
+    them and back. Gates leading anywhere else are walls in the test."""
+    picked = {number: set(chosen)}
+    for square, to in sorted(levels[number].exits.items()):
+        if square[:2] in chosen:
+            picked.setdefault(levels[number].gates[levels[number].at(square)], set()).add(to[:2])
+    for k in picked:
+        if k != number:
+            picked[k] |= {square[:2] for square in levels[k].find('U')}
+    order = [number] + sorted(k for k in picked if k != number)
+    renumber = {k: n for n, k in enumerate(order)}
+    world = []
+    for k in order:
+        level = levels[k]
+        cells = {key: list(level.cells[key]) for key in picked[k]}
+        if k == number:
+            cells = {key: [EMPTY if c in STARTS else c for c in squares] for key, squares in cells.items()}
+            cells[start[:2]][start[2]] = 'u'
+        gates = {gate: renumber[to] for gate, to in level.gates.items() if to in renumber}
+        exits = {square: to for square, to in level.exits.items()
+                 if square[:2] in cells and level.gates[level.at(square)] in renumber and to[:2] in picked[level.gates[level.at(square)]]}
+        world.append(Level(cells, {key: name for key, name in level.powers.items() if key[:2] in cells}, gates, exits=exits))
+    return world
 
 
 def test_player_header(keys, health, swords, power_ups):
@@ -753,13 +1055,13 @@ def find_compiler():
     return devkit if os.path.exists(devkit) else shutil.which('g++')
 
 
-def prepare_test(cells, powers, keys, health, swords, power_ups):
+def prepare_test(levels, keys, health, swords, power_ups):
     """Copies the sketch to simulator/test_build with the test level in it.
     Returns the steps that build it, and the program they make (see build_steps)."""
     if os.path.isdir(TEST_BUILD):
         shutil.rmtree(TEST_BUILD)
     shutil.copytree(SKETCH, TEST_BUILD)
-    export_to_header(cells, powers, os.path.join(TEST_BUILD, 'level.h'))
+    export_to_header(levels, os.path.join(TEST_BUILD, 'level.h'))
     with open(os.path.join(TEST_BUILD, 'test_player.h'), 'w', encoding='utf-8') as f:
         f.write(test_player_header(keys, health, swords, power_ups))
     program = os.path.join(TEST_BUILD, 'GambesonTest' + ('.exe' if sys.platform == 'win32' else ''))
@@ -828,6 +1130,12 @@ def draw_icon_shape(canvas, name, color, background):
         canvas.create_arc(4, 3, 24, 17, start=200, extent=140, style='arc', outline=color, width=2)
         for x0, x1 in ((8, 6), (14, 14), (20, 22)):
             canvas.create_line(x0, 16, x1, 21, fill=color, width=2)
+    elif name == 'world':                    # three levels, joined by gates
+        for x, y in ((3, 3), (18, 3), (10, 16)):
+            canvas.create_rectangle(x, y, x + 7, y + 7, outline=color, width=2)
+        canvas.create_line(10, 6, 18, 6, fill=color, width=2)
+        canvas.create_line(7, 10, 11, 16, fill=color, width=2)
+        canvas.create_line(21, 10, 17, 16, fill=color, width=2)
     elif name == 'moon':                     # dark mode is on
         canvas.create_oval(6, 5, 22, 21, outline=color, fill=color)
         canvas.create_oval(11, 2, 27, 18, outline=background, fill=background)
@@ -875,9 +1183,12 @@ class LevelMaker(tk.Tk):
     def __init__(self):
         super().__init__()
         self.geometry('1100x780')
-        self.cells = {(0, 0): blank_cell()}
-        self.cells[(0, 0)][4 * SIZE + 4] = 'u'
-        self.powers = {}
+        first = Level({(0, 0): blank_cell()})
+        first.cells[(0, 0)][4 * SIZE + 4] = 'u'
+        self.levels, self.current = [first], 0   # the world, and which level is being edited
+        self.world_view = False              # showing the world view instead of a level
+        self.world_press = None              # a level being clicked or dragged in the world view (see on_world_press)
+        self.notice = ''                     # something to tell you, kept on the status line until your next click
         self.path, self.dirty, self.tool = None, False, 'w'
         self.history = []                    # snapshots for undo, newest last
         self.system_dark = system_prefers_dark()
@@ -906,6 +1217,27 @@ class LevelMaker(tk.Tk):
         self.apply_theme()
         self.update_title()
         self.after(THEME_CHECK_MS, self.follow_system_theme)
+
+    # ---------- The level being edited: cells and powers are its own ----------
+    @property
+    def edited(self):
+        return self.levels[self.current]
+
+    @property
+    def cells(self):
+        return self.edited.cells
+
+    @cells.setter
+    def cells(self, cells):
+        self.edited.cells = cells
+
+    @property
+    def powers(self):
+        return self.edited.powers
+
+    @powers.setter
+    def powers(self, powers):
+        self.edited.powers = powers
 
     # ---------- Zoom: squares and gaps scale with it ----------
     @property
@@ -947,7 +1279,7 @@ class LevelMaker(tk.Tk):
         small zooms a second. So while you zoom, what's drawn is just stretched, which is quick, and
         once you stop for ZOOM_SETTLE_MS it's redrawn properly (see finish_zoom)."""
         zoom = max(self.min_zoom(), min(ZOOM_MAX, zoom))
-        if abs(zoom - self.zoom) < 1e-3:
+        if abs(zoom - self.zoom) < 1e-3 or self.world_view:   # (the world view doesn't zoom)
             return
         if x is None:
             x, y = self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2
@@ -998,6 +1330,15 @@ class LevelMaker(tk.Tk):
         self.file_menu.add_command(label='Save...', accelerator='Ctrl+S', command=self.save_file)
         self.file_menu.add_command(label='Export to level.h', accelerator='Ctrl+E', command=self.export)
         self.file_button.config(menu=self.file_menu)
+        self.view_button = tk.Menubutton(self.menu_bar, text='View', padx=10, pady=3, relief='flat')
+        self.view_button.pack(side='left')
+        self.view_menu = tk.Menu(self.view_button, tearoff=0)
+        self.view_menu.add_command(label='World view', accelerator='Ctrl+W', command=self.toggle_world)
+        self.sorted_tools = tk.BooleanVar(value=True)
+        self.view_menu.add_checkbutton(label='Blocks in alphabetical order', variable=self.sorted_tools,
+                                       command=self.build_tiles)
+        self.view_button.config(menu=self.view_menu)
+        self.bind_all('<Control-w>', lambda e: self.toggle_world())
         self.bind_all('<Control-o>', lambda e: self.open_file())
         self.bind_all('<Control-s>', lambda e: self.save_file())
         self.bind_all('<Control-e>', lambda e: self.export())
@@ -1007,14 +1348,12 @@ class LevelMaker(tk.Tk):
     def build_toolbar(self):
         self.bar = tk.Frame(self, padx=6, pady=6)
         self.bar.pack(side='left', fill='y')
-        self.tool_widgets, self.icons = {}, {}
-        for i, (char, tip) in enumerate(TILES):
-            label = self.square_button(self.bar, text=char, font=FONT)
-            label.master.grid(row=i // 2, column=i % 2, padx=2, pady=2)
-            label.bind('<Button-1>', lambda e, c=char: self.select_tool(c))
-            Tooltip(label, tip, self.theme)
-            self.tool_widgets[char] = label
-        row = len(TILES) // 2 + 1
+        self.tile_frame, self.icon_frame = tk.Frame(self.bar), tk.Frame(self.bar)
+        self.tile_frame.pack(side='top', anchor='w')
+        self.icon_frame.pack(side='top', anchor='w', pady=(10, 0))
+        self.tool_widgets, self.icons, self.tile_buttons = {}, {}, []
+        self.build_tiles()
+        row = 0
         buttons = [
             (DELETE, row, 0, lambda e: self.select_tool(DELETE),
              'Delete tool (Delete key): click a cell to delete it. Asks first if anything is in it. '
@@ -1026,15 +1365,48 @@ class LevelMaker(tk.Tk):
             ('eye', row + 1, 1, lambda e: self.toggle_preview(),
              'Color preview: shows every square in its game colors, animated like the game.'),
             ('theme', row + 2, 0, lambda e: self.toggle_dark(), 'Dark mode on or off.'),
+            ('world', row + 2, 1, lambda e: self.toggle_world(),
+             'World view (Ctrl+W): every level, and the gates between them. Click a level to edit it, drag one to move '
+             'it, right-click one for more.'),
         ]
         for name, r, column, action, tip in buttons:
-            icon = self.icon_button(self.bar)
-            icon.grid(row=r, column=column, padx=2, pady=(10 if r == row else 2, 2))
+            icon = self.icon_button(self.icon_frame)
+            icon.grid(row=r, column=column, padx=2, pady=2)
             icon.bind('<Button-1>', action)
             Tooltip(icon, tip, self.theme)
             self.icons[name] = icon
         self.tool_widgets[DELETE] = self.icons[DELETE]
         self.tool_widgets[TEST] = self.icons[TEST]
+
+    def build_tiles(self):
+        """The block buttons. In alphabetical order (View menu): capitals, each beside its lowercase
+        letter, then the digits; letters that aren't blocks yet are grayed out. Otherwise, TILES' order."""
+        for label in self.tile_buttons:
+            label.master.destroy()
+        self.tile_buttons = []
+        for char in [c for c in self.tool_widgets if c not in (DELETE, TEST)]:
+            del self.tool_widgets[char]
+        tips = dict(TILES)
+        if self.sorted_tools.get():
+            across = 2 * SORTED_PAIRS_PER_ROW
+            letters = [c for pair in zip(string.ascii_uppercase, string.ascii_lowercase) for c in pair]
+            places = [(c, n // across, n % across) for n, c in enumerate(letters)]
+            below = -(-len(letters) // across)
+            places += [(c, below + n // across, n % across) for n, c in enumerate(string.digits)]
+        else:
+            places = [(c, n // 2, n % 2) for n, (c, _) in enumerate(TILES)]
+        for char, row, column in places:
+            label = self.square_button(self.tile_frame, text=char, font=FONT)
+            label.master.grid(row=row, column=column, padx=2, pady=2)
+            self.tile_buttons.append(label)
+            if char in tips:
+                label.bind('<Button-1>', lambda e, c=char: self.select_tool(c))
+                Tooltip(label, tips[char], self.theme)
+                self.tool_widgets[char] = label
+            else:                               # not a block (yet): grayed out, and it does nothing
+                label.config(state='disabled')
+        if hasattr(self, 'canvas'):             # (once the window's built)
+            self.style_toolbar()
 
     def square_button(self, master, **options):
         """A raised square button with text: a BUTTON x BUTTON frame, the label filling it."""
@@ -1063,6 +1435,7 @@ class LevelMaker(tk.Tk):
         self.canvas.pack(side='left', fill='both', expand=True)
         for sequence, handler in [('<Motion>', self.on_hover), ('<Leave>', self.on_leave),
                                   ('<Button-1>', self.on_click), ('<B1-Motion>', self.on_paint),
+                                  ('<ButtonRelease-1>', self.on_release),
                                   ('<Button-3>', self.on_right_click), ('<MouseWheel>', self.on_wheel),
                                   ('<Shift-MouseWheel>', self.on_wheel), ('<Control-MouseWheel>', self.on_zoom_wheel),
                                   ('<Control-Button-4>', self.on_zoom_wheel), ('<Control-Button-5>', self.on_zoom_wheel)]:
@@ -1081,6 +1454,10 @@ class LevelMaker(tk.Tk):
         Tooltip(self.zoom_out, 'Zoom out (or pinch, or Ctrl + scroll)', self.theme)
         Tooltip(self.zoom_in, 'Zoom in (or pinch, or Ctrl + scroll)', self.theme)
         Tooltip(self.info_button, 'How much memory the level uses (click again to close)', self.theme)
+        # Top left, over the canvas: which level this is, once there's more than one. Click it for the world view.
+        self.level_tag = tk.Label(area, font=('Segoe UI', 10, 'bold'), padx=8, pady=3, cursor='hand2')
+        self.level_tag.bind('<Button-1>', lambda e: self.toggle_world())
+        Tooltip(self.level_tag, 'The world view: every level, and the gates between them (Ctrl+W)', self.theme)
         # Top right, over the canvas: what a test build is doing (see show_progress)
         self.progress = tk.Frame(area, padx=10, pady=8)
         self.progress_label = tk.Label(self.progress, anchor='w', justify='left', font=('Segoe UI', 9))
@@ -1118,8 +1495,9 @@ class LevelMaker(tk.Tk):
 
         self.capacity_box, self.costs_box = box(), box()
         self.bars = {}
+        self.bar_titles = {}
         for kind, title in (('ram', 'RAM for the game'), ('storage', 'Program storage')):
-            label(self.capacity_box, bold=True).config(text=title)
+            self.bar_titles[kind] = (label(self.capacity_box, bold=True), title)
             bar = tk.Canvas(self.capacity_box, width=METER_BAR_PX, height=7, highlightthickness=0)
             bar.pack(anchor='w', pady=2)
             self.bars[kind] = (bar, label(self.capacity_box), label(self.capacity_box))
@@ -1153,12 +1531,16 @@ class LevelMaker(tk.Tk):
             self.cost_text.pack_forget()
 
     def update_meter(self):
-        """Recounts the level and redraws the meter."""
-        counts = level_counts(self.cells)
-        ram, storage = level_usage(counts)
+        """Recounts the world and redraws the meter. The costs say how many more of each thing fit in
+        the level being edited: up to the most any level has, a thing costs no more RAM (that's already
+        kept for the biggest level), only storage."""
+        counts = [level_counts(level.cells) for level in self.levels]
+        here = counts[self.current]
+        ram, storage = world_usage(self.levels)
         used = {'ram': ram + self.memory['ram_base'], 'storage': storage + self.memory['storage_base']}
         limit = {'ram': RAM_LIMIT, 'storage': self.memory['storage_limit']}
         left = {kind: limit[kind] - used[kind] for kind in used}
+        several = len(self.levels) > 1
         for kind, (bar, numbers, remaining) in self.bars.items():
             share = used[kind] / limit[kind]
             color = '#3fb950' if share < 0.75 else '#d29922' if share < 0.9 else '#f85149'
@@ -1170,17 +1552,33 @@ class LevelMaker(tk.Tk):
                 remaining.config(text=f'{left[kind]:,} bytes left', fg=self.theme('text'))
             else:
                 remaining.config(text=f'Over by {-left[kind]:,} bytes: it won\'t build!', fg='#f85149')
-        pickups = counts['nine'] + counts['eight']
+        for kind, (title, whole) in self.bar_titles.items():
+            title.config(text=whole + (('  (the biggest level)' if kind == 'ram' else '  (every level)') if several else ''))
+        pickups = here['nine'] + here['eight']
         lines = []
         for thing, name in (('room', 'Room'), ('mover', 'Moving wall (x y X Y)'), ('nine', '9'), ('eight', '8'),
-                            ('hunter', 'b'), ('entrance', 'Doorway square between rooms')):
+                            ('hunter', 'b'), ('entrance', 'Doorway between rooms'), ('gate', 'Gate square')):
             cost = COSTS[thing]
-            more = min(max(0, left[kind]) // cost[kind] for kind in ('ram', 'storage') if cost[kind])
+            most = max(c[thing] for c in counts)
+            fits = []
+            if cost['ram']:
+                spare = max(0, left['ram']) // cost['ram']
+                fits.append(spare if thing in WORLDWIDE else spare + most - here[thing])
+            if cost['storage']:
+                fits.append(max(0, left['storage']) // cost['storage'])
+            more = min(fits)
             if thing in ('nine', 'eight'):
                 more = min(more, MAX_PICKUPS - pickups)
-            price = f'{cost["ram"]} B RAM' + (f' + {cost["storage"]} B storage' if cost['storage'] else '')
-            lines.append(f'{name}: {price}\n    {counts[thing]:,} used, {more:,} more fit')
-        lines.append(f'9s and 8s together: {pickups} of {MAX_PICKUPS}')
+            price = ' + '.join(f'{cost[kind]} B {label}' for kind, label in (('ram', 'RAM'), ('storage', 'storage')) if cost[kind])
+            if several:
+                total = sum(c[thing] for c in counts)
+                lines.append(f'{name}: {price}\n    {here[thing]:,} here ({total:,} in all), {more:,} more fit here')
+            else:
+                lines.append(f'{name}: {price}\n    {here[thing]:,} used, {more:,} more fit')
+        new_level = COSTS['level']['storage'] + COSTS['room']['storage'] + 2 * COSTS['gate']['storage']
+        lines.append(f'New level, with its first cell and a gate each way: {new_level} B storage (RAM only grows for '
+                     f'the biggest level)\n    {len(counts):,} in the world, {max(0, left["storage"]) // new_level:,} more fit')
+        lines.append(f'9s and 8s together{" here" if several else ""}: {pickups} of {MAX_PICKUPS}')
         lines.append('Every other block: free')
         self.cost_text.config(text='\n'.join(lines))
         if self.memory['build_time']:
@@ -1236,6 +1634,7 @@ class LevelMaker(tk.Tk):
     def select_tool(self, tool):
         self.tool = tool
         self.style_toolbar()
+        self.update_level_tag()
 
     # ---------- Theme ----------
     def theme(self, part):
@@ -1257,8 +1656,10 @@ class LevelMaker(tk.Tk):
     def apply_theme(self):
         bar, text, hover = self.theme('bar'), self.theme('text'), self.theme('button')
         self.menu_bar.config(bg=bar)
-        self.file_button.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
-        self.file_menu.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
+        for widget in (self.file_button, self.file_menu, self.view_button, self.view_menu):
+            widget.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
+        for frame in (self.tile_frame, self.icon_frame):
+            frame.config(bg=bar)
         self.bar.config(bg=bar)
         self.meter.config(bg=bar)
         for widget in self.meter_frames:
@@ -1293,6 +1694,7 @@ class LevelMaker(tk.Tk):
         if self.progress_shown:
             self.show_progress(*self.progress_shown)
         self.zoom_label.config(bg=self.theme('canvas'), fg=text)
+        self.level_tag.config(bg=hover, fg=text)
         for icon, name in ((self.zoom_out, 'minus'), (self.zoom_in, 'plus'), (self.info_button, 'info'), (self.close_button, 'close')):
             icon.config(bg=hover)
             draw_icon(icon, name, text, hover)
@@ -1301,6 +1703,9 @@ class LevelMaker(tk.Tk):
         match_title_bar(self, self.dark)
 
     def style_toolbar(self):
+        for label in self.tile_buttons:
+            if label.cget('state') == 'disabled':
+                label.config(bg=self.theme('ghost'), disabledforeground=self.theme('ghost_line'), relief='flat')
         for tool, widget in self.tool_widgets.items():
             chosen = tool == self.tool
             widget.config(bg=self.theme('selected') if chosen else self.theme('button'), relief='sunken' if chosen else 'raised')
@@ -1308,7 +1713,7 @@ class LevelMaker(tk.Tk):
                 widget.config(fg=self.theme('text'))
         for name, icon in self.icons.items():
             if name not in (DELETE, TEST):
-                icon.config(bg=self.theme('button'))
+                icon.config(bg=self.theme('selected') if name == 'world' and self.world_view else self.theme('button'))
             shape = {'eye': 'eye_open' if self.previewing else 'eye_closed', 'theme': 'moon' if self.dark else 'sun'}.get(name, name)
             draw_icon(icon, shape, self.theme('icon'), icon.cget('bg'))
 
@@ -1318,10 +1723,15 @@ class LevelMaker(tk.Tk):
         return self.gap + (cx - self.min_x) * self.step, self.gap + (cy - self.min_y) * self.step
 
     def redraw(self):
-        """Draws every cell, plus a ring of dashed cells around them that you can click to create."""
+        """Draws every cell, plus a ring of dashed cells around them that you can click to create.
+        (Or, in the world view, every level.)"""
+        self.update_level_tag()
         c = self.canvas
         c.delete('all')
         self.rects, self.texts, self.labels, self.shown_colors = {}, {}, {}, {}
+        if self.world_view:
+            self.draw_world()
+            return
         xs = [x for x, _ in self.cells] or [0]
         ys = [y for _, y in self.cells] or [0]
         self.min_x, self.max_x, self.min_y, self.max_y = min(xs) - 1, max(xs) + 1, min(ys) - 1, max(ys) + 1
@@ -1388,9 +1798,16 @@ class LevelMaker(tk.Tk):
         self.update_meter()
 
     def update_label(self, cx, cy, i):
-        """Under a 9: the first three letters of the power-up it gives."""
-        if (cx, cy, i) in self.labels:       # (below 60% zoom there are none)
-            self.canvas.itemconfig(self.labels[(cx, cy, i)], text=self.powers.get((cx, cy, i), '')[:3])
+        """Under a 9: the first three letters of the power-up it gives. Under a gate: the level it leads to."""
+        if (cx, cy, i) not in self.labels:   # (below 60% zoom there are none)
+            return
+        char = self.cells[(cx, cy)][i]
+        if char in GATES:
+            to = self.edited.gates.get(char)
+            text = '?' if to is None else level_name(to)
+        else:
+            text = self.powers.get((cx, cy, i), '')[:3]
+        self.canvas.itemconfig(self.labels[(cx, cy, i)], text=text)
 
     # ---------- Color preview ----------
     def toggle_preview(self):
@@ -1419,14 +1836,14 @@ class LevelMaker(tk.Tk):
 
     # ---------- Undo ----------
     def remember(self):
-        """Saves the level before a change, so undo can bring it back."""
-        self.history.append(({key: list(squares) for key, squares in self.cells.items()}, dict(self.powers)))
+        """Saves the world before a change, so undo can bring it back."""
+        self.history.append(([level.copy() for level in self.levels], self.current))
         del self.history[:-UNDO_STEPS]
 
     def undo(self):
         if not self.history:
             return
-        self.cells, self.powers = self.history.pop()
+        self.levels, self.current = self.history.pop()
         self.redraw()
         self.mark_dirty()
 
@@ -1448,6 +1865,16 @@ class LevelMaker(tk.Tk):
         return cx, cy, (ry // self.sq) * SIZE + rx // self.sq
 
     def on_hover(self, event):
+        if self.world_view:
+            k = self.world_level_at(event)
+            if k is None:
+                self.status.config(text='')
+                return
+            level = self.levels[k]
+            leads = ', '.join(f'{gate} to {level_name(to)}' for gate, to in sorted(level.gates.items()))
+            self.status.config(text=f'Level {level_name(k)}: {len(level.cells)} cells' + (f', gates {leads}' if leads else '')
+                               + '.   Click to edit it, drag to move it, right-click for more.')
+            return
         spot = self.spot(event)
         if not spot:
             self.on_leave()
@@ -1466,19 +1893,42 @@ class LevelMaker(tk.Tk):
         note = '   (click to create this cell)' if (cx, cy) not in self.cells else ''
         if (cx, cy, i) in self.powers:
             note += f'   this 9 gives {self.powers[(cx, cy, i)]}'
-        self.status.config(text=f'Cell ({cx}, {cy})   square ({i % SIZE}, {i // SIZE}){note}')
+        char = self.cells[(cx, cy)][i] if (cx, cy) in self.cells else EMPTY
+        if char in GATES:
+            to = self.edited.gates.get(char)
+            there = self.edited.exits.get((cx, cy, i))
+            note += f'   gate {char} leads ' + ('nowhere' if to is None or not there else
+                                                f'to level {level_name(to)}, cell ({there[0]}, {there[1]}), '
+                                                f'square ({there[2] % SIZE}, {there[2] // SIZE})')
+        where = f'Level {level_name(self.current)}   ' if len(self.levels) > 1 else ''
+        self.status.config(text=f'{where}Cell ({cx}, {cy})   square ({i % SIZE}, {i // SIZE}){note}'
+                                + (f'      {self.notice}' if self.notice else ''))
 
     def on_leave(self, _event=None):
+        self.status.config(text='')
+        if self.world_view:
+            return
         self.canvas.itemconfig(self.cell_box, state='hidden')
         self.canvas.itemconfig(self.square_box, state='hidden')
-        self.status.config(text='')
+
+    def tell(self, text):
+        """Puts a notice on the status line, which stays there (after where the mouse is) until your next click."""
+        self.notice = text
+        self.status.config(text=text)
 
     def on_click(self, event):
-        self.on_paint(event, clicked=True)
+        self.notice = ''
+        if self.world_view:
+            self.on_world_press(event)
+        else:
+            self.on_paint(event, clicked=True)
 
     def on_paint(self, event, clicked=False):
+        if self.world_view:
+            self.on_world_drag(event)
+            return
         spot = self.spot(event)
-        one_click_tool = self.tool in ('9', DELETE, TEST)  # these act on clicks, not drags
+        one_click_tool = self.tool in ('9', DELETE, TEST) or self.tool in GATES   # these act on clicks, not drags
         if not spot or (one_click_tool and not clicked):
             return
         cx, cy, i = spot
@@ -1500,26 +1950,36 @@ class LevelMaker(tk.Tk):
                 self.redraw()
                 self.on_hover(event)
             else:
-                self.ask_test(cx, cy, event)
+                self.ask_test(self.current, (self.test_cells & set(self.cells)) | {(cx, cy)}, (cx, cy), event)
             return
         if self.tool == '9':
             self.ask_power_up(cx, cy, i, event)
             return
         if (cx, cy) in self.cells and self.cells[(cx, cy)][i] == self.tool:
             return                          # nothing to change
+        if self.tool == 'p' and (i % SIZE in (0, SIZE - 1) or i // SIZE in (0, SIZE - 1)):
+            self.tell("A p can't go on a cell's border (it never spreads there either).")
+            return
+        if self.tool in GATES:              # a gate: where does it lead?
+            self.place_gate(cx, cy, i, event)
+            return
         self.remember()
+        self.place(cx, cy, i, self.tool)
+        self.on_hover(event)
+
+    def place(self, cx, cy, i, char):
+        """Puts a block on a square, making its cell first if it's a dashed one. A start (u or U) moves
+        here from anywhere else in the level: a level has one, at most."""
         if (cx, cy) not in self.cells:      # clicking a dashed cell creates it
             before = self.origin(cx, cy)
             self.cells[(cx, cy)] = blank_cell()
             self.redraw()
             self.keep_in_place(cx, cy, before)
-        if self.tool == 'u':                # only one start: move it here
-            for (x, y), squares in self.cells.items():
-                for j, char in enumerate(squares):
-                    if char == 'u':
-                        self.set_square(x, y, j, EMPTY)
-        self.set_square(cx, cy, i, self.tool)
-        self.on_hover(event)
+        if self.cells[(cx, cy)][i] in GATES:   # painting over a gate removes it (see remove_gates)
+            self.remove_gates([(cx, cy, i)])
+        for x, y, j in self.edited.find(STARTS) if char in STARTS else []:
+            self.set_square(x, y, j, EMPTY)
+        self.set_square(cx, cy, i, char)
 
     def keep_in_place(self, cx, cy, before):
         """After the grid grows left or up, scroll so the clicked cell stays under the mouse."""
@@ -1574,28 +2034,306 @@ class LevelMaker(tk.Tk):
             name = choice.get()             # read it before closing: the dropdown goes away with the window
             win.destroy()
             self.remember()
-            if (cx, cy) not in self.cells:
-                self.cells[(cx, cy)] = blank_cell()
-                self.redraw()
-            if self.cells[(cx, cy)][i] != '9':
-                self.set_square(cx, cy, i, '9')
+            if (cx, cy) not in self.cells or self.cells[(cx, cy)][i] != '9':
+                self.place(cx, cy, i, '9')
             self.powers[(cx, cy, i)] = name
             self.update_label(cx, cy, i)
             self.mark_dirty()
 
         self.popup_buttons(win, 'OK', place)
 
-    def ask_test(self, cx, cy, event):
-        """Asks how the test player starts, then builds and runs the test."""
-        chosen = sorted((self.test_cells & set(self.cells)) | {(cx, cy)}, key=lambda c: (c[1], c[0]))
-        start = next(((x, y, i) for x, y in chosen for i, c in enumerate(self.cells[(x, y)]) if c == 'u'), None)
-        if not start:                       # no 'u' in these cells: the empty square nearest this one's middle
+    def place_gate(self, cx, cy, i, event):
+        """A gate: if this level's gate of that number already joins a level, it leads to a square of the
+        same gate there (asked, if there's more than one). If not, a popup asks which level it joins."""
+        gate = self.tool
+        to = self.edited.gates.get(gate)
+        if to is None:
+            self.ask_gate_level(cx, cy, i, event)
+            return
+        choices = self.levels[to].find(gate)
+        if len(choices) > 1:
+            self.ask_gate_exit((cx, cy, i), event, placing=True)
+            return
+        self.remember()
+        self.place(cx, cy, i, gate)
+        self.edited.exits[(cx, cy, i)] = choices[0]
+
+    def ask_gate_level(self, cx, cy, i, event):
+        """A gate number this level doesn't have yet: a popup asks which level it joins, a new one (added
+        to the world) or any level it could (see levels_free_for). That level's gate of the same number
+        joins back here: in a new level, it's in the middle of its first cell; in another, it's put in
+        for you (place more there, or move it, as you like). OK places this one."""
+        gate = self.tool
+        new = f'A new level, {level_name(len(self.levels))}'
+        choices = [new] + [f'Level {level_name(k)}' for k in levels_free_for(self.levels, self.current, gate)]
+        bg, text = self.theme('bar'), self.theme('text')
+        win = self.popup('Gate', event)
+        tk.Label(win, text=f'Which level does gate {gate} join level {level_name(self.current)} to?', padx=10, pady=8,
+                 bg=bg, fg=text).pack()
+        choice = ttk.Combobox(win, values=choices, state='readonly', width=24)
+        choice.set(new)
+        choice.pack(padx=10)
+        tk.Label(win, text=f'Its gate {gate} will join back here. Each gate number joins a level to one other, and two '
+                           'levels are joined by one number.', wraplength=320, fg=self.theme('dim_text'), bg=bg,
+                 padx=10, pady=6).pack()
+
+        def go():
+            picked = choice.get()           # read it before closing: the dropdown goes away with the window
+            win.destroy()
+            self.remember()
+            if picked == new:
+                to = len(self.levels)
+                self.levels.append(Level({(0, 0): blank_cell()}, spot=free_spot(self.levels, self.edited.spot)))
+                where = (0, 0, SIZE * SIZE // 2)
+            else:
+                to = level_number(picked.split()[-1])
+                where = gate_spot(self.levels[to])
+            self.levels[to].cells[where[:2]][where[2]] = gate
+            link(self.levels, self.current, gate, to)
+            self.place(cx, cy, i, gate)
+            self.edited.exits[(cx, cy, i)] = where
+            self.levels[to].exits[where] = (cx, cy, i)
+            self.redraw()                   # (the level's name goes up in the corner)
+            self.tell(f'Gate {gate} now joins level {level_name(to)}, where its {gate} is in cell ({where[0]}, {where[1]}) '
+                      f'at square ({where[2] % SIZE}, {where[2] // SIZE}).')
+
+        self.popup_buttons(win, 'OK', go)
+
+    def ask_gate_exit(self, square, event, placing=False):
+        """Which square of its gate, in the level its number joins, a gate square leads to: a popup with a
+        little map of each level, the gate's squares as dots, and arrows for where each leads. Click a dot
+        in the other level to choose. placing: the gate isn't there yet, and OK puts it there too."""
+        gate = self.tool if placing else self.edited.at(square)
+        to = self.edited.gates[gate]
+        choices = self.levels[to].find(gate)
+        bg, text = self.theme('bar'), self.theme('text')
+        win = self.popup('Gate', event)
+        tk.Label(win, text=f'Which {gate} in level {level_name(to)} does this one lead to? Click it.',
+                 padx=10, pady=8, bg=bg, fg=text).pack()
+        canvas = tk.Canvas(win, width=2 * GATE_MAP[0] + GATE_MAP_GAP, height=GATE_MAP[1] + 30, highlightthickness=0,
+                           bg=self.theme('canvas'))
+        canvas.pack(padx=10)
+        now = self.edited.exits.get(square)
+        chosen = {'square': now if now in choices else choices[0], 'dots': {}}
+        tk.Label(win, text=f'Arrows show where each {gate} leads: cyan from level {level_name(self.current)}, gray from level '
+                           f'{level_name(to)}. Yours is the thick one.', wraplength=2 * GATE_MAP[0], fg=self.theme('dim_text'),
+                 bg=bg, padx=10, pady=6).pack()
+
+        def draw():
+            chosen['dots'] = self.draw_gate_map(canvas, square, gate, to, chosen['square'])
+
+        def click(e):                       # the nearest dot in the other level, if the click's on one
+            near = min(chosen['dots'], key=lambda s: (chosen['dots'][s][0] - e.x) ** 2 + (chosen['dots'][s][1] - e.y) ** 2)
+            x, y = chosen['dots'][near]
+            if (x - e.x) ** 2 + (y - e.y) ** 2 <= 14 ** 2:
+                chosen['square'] = near
+                draw()
+
+        canvas.bind('<Button-1>', click)
+        draw()
+
+        def go():
+            win.destroy()
+            self.remember()
+            if placing:
+                self.place(*square, gate)
+            self.edited.exits[square] = chosen['square']
+            self.mark_dirty()
+
+        self.popup_buttons(win, 'OK', go)
+
+    def draw_gate_map(self, c, square, gate, to, picked):
+        """The gate popup's picture: on the left, the level being edited; on the right, the level the gate
+        joins. Each is its cells, small, with a dot on each square of the gate, and arrows for where each
+        leads (this one, to 'picked', thick). Returns where the right-hand dots are: {square: (x, y)}."""
+        c.delete('all')
+        here, there = self.edited, self.levels[to]
+        dots = {}                           # (side, square) -> where its dot is
+        for side, (level, number) in enumerate(((here, self.current), (there, to))):
+            left = side * (GATE_MAP[0] + GATE_MAP_GAP)
+            cells = set(level.cells) | ({square[:2]} if side == 0 else set())   # (a dashed cell, about to be made)
+            xs, ys = [x for x, _ in cells], [y for _, y in cells]
+            wide, tall = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+            px = min(8.0, (GATE_MAP[0] - 10) / (wide * SIZE), (GATE_MAP[1] - 10) / (tall * SIZE))   # pixels per square
+            ox = left + (GATE_MAP[0] - wide * SIZE * px) / 2
+            oy = 24 + (GATE_MAP[1] - tall * SIZE * px) / 2
+            where = lambda s: (ox + ((s[0] - min(xs)) * SIZE + s[2] % SIZE + 0.5) * px,
+                               oy + ((s[1] - min(ys)) * SIZE + s[2] // SIZE + 0.5) * px)
+            c.create_text(left + GATE_MAP[0] / 2, 10, text=f'Level {level_name(number)}', fill=self.theme('text'), font=FONT)
+            for cx, cy in cells:
+                x0, y0 = ox + (cx - min(xs)) * SIZE * px, oy + (cy - min(ys)) * SIZE * px
+                c.create_rectangle(x0, y0, x0 + SIZE * px, y0 + SIZE * px, fill=self.theme('square'), outline=self.theme('grid'))
+            for s in set(level.find(gate)) | ({square} if side == 0 else set()):
+                dots[(side, s)] = where(s)
+
+        def arrow(start, end, color, width, bend):
+            (x0, y0), (x1, y1) = start, end
+            c.create_line(x0, y0, (x0 + x1) / 2, (y0 + y1) / 2 + bend, x1, y1, smooth=True, arrow='last',
+                          arrowshape=(10, 12, 4), fill=color, width=width)
+
+        for s, target in here.exits.items():   # where each square of the gate leads, both ways
+            if s != square and (0, s) in dots and (1, target) in dots:
+                arrow(dots[(0, s)], dots[(1, target)], GATE_LINE, 1, -30)
+        for s, target in there.exits.items():
+            if (1, s) in dots and (0, target) in dots:
+                arrow(dots[(1, s)], dots[(0, target)], self.theme('dim_text'), 1, 30)
+        arrow(dots[(0, square)], dots[(1, picked)], self.theme('selected'), 3, -30)
+        for (side, s), (x, y) in dots.items():
+            ring = self.theme('selected') if (side, s) in ((0, square), (1, picked)) else self.theme('canvas')
+            c.create_oval(x - 6, y - 6, x + 6, y + 6, fill=GATE_LINE, outline=ring, width=3,
+                          tags=('dot', f'{side}:{s[0]},{s[1]},{s[2]}'))
+        return {s: xy for (side, s), xy in dots.items() if side == 1}
+
+    # ---------- The world view: every level as a square, joined by lines for their gates ----------
+    def toggle_world(self):
+        self.world_view, self.world_press = not self.world_view, None
+        if self.world_view:
+            self.tool = EMPTY                   # (clicking a level edits it; pick the test tool there to test one)
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+        self.style_toolbar()
+        self.redraw()
+
+    def open_level(self, number):
+        """Edits another level (cells picked for testing or deleting were the old level's)."""
+        self.current, self.world_view, self.world_press = number, False, None
+        self.test_cells, self.delete_cells = set(), set()
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+        self.style_toolbar()
+        self.redraw()
+
+    def update_level_tag(self):
+        """The top left corner: the level's name (with only one, how to add another), or in the world view, what to do."""
+        if self.world_view:
+            text = 'World: click a level to test it' if self.tool == TEST else 'World: click a level to edit it'
+        else:
+            text = f'Level {level_name(self.current)}' if len(self.levels) > 1 else 'Place a gate to add a level'
+        self.level_tag.config(text=text)
+        self.level_tag.place(x=24, y=24)
+
+    def world_origin(self, number):
+        """Top-left pixel of a level's square in the world view (one being dragged: wherever it is now)."""
+        press = self.world_press
+        if press and press['dragged'] and press['number'] == number:
+            return press['at']
+        x, y = self.levels[number].spot
+        return WORLD_GAP + (x - self.world_min[0]) * WORLD_STEP, WORLD_GAP + (y - self.world_min[1]) * WORLD_STEP
+
+    def draw_world(self):
+        c = self.canvas
+        spots = [level.spot for level in self.levels]
+        self.world_min = (min(x for x, _ in spots), min(y for _, y in spots))
+        middle = lambda k: tuple(v + WORLD_BOX / 2 for v in self.world_origin(k))
+        for k, level in enumerate(self.levels):   # a line for each gate number joining two levels, labeled with it
+            for gate, to in sorted(level.gates.items()):
+                if k > to:
+                    continue
+                (ax, ay), (bx, by) = middle(k), middle(to)
+                mx, my = (ax + bx) / 2, (ay + by) / 2
+                length = max(1.0, ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5)
+                across = (-(by - ay) / length, (bx - ax) / length)
+                for (sx, sy), number in (((ax, ay), k), ((bx, by), to)):   # each side: a line per square, side by side
+                    n = min(LINES_PER_SIDE, len(self.levels[number].find(gate)))
+                    for j in range(n):
+                        off = (j - (n - 1) / 2) * 5
+                        c.create_line(sx + across[0] * off, sy + across[1] * off, mx + across[0] * off, my + across[1] * off,
+                                      fill=GATE_LINE, width=2)
+                c.create_oval(mx - 11, my - 11, mx + 11, my + 11, fill=self.theme('bar'), outline=GATE_LINE, width=2)
+                c.create_text(mx, my, text=gate, fill=self.theme('text'), font=FONT)
+        for k, level in enumerate(self.levels):
+            x, y = self.world_origin(k)
+            here = k == self.current
+            c.create_rectangle(x, y, x + WORLD_BOX, y + WORLD_BOX, fill=self.theme('square'),
+                               outline=self.theme('selected') if here else self.theme('grid'), width=3 if here else 1)
+            c.create_text(x + WORLD_BOX / 2, y + WORLD_BOX / 2 - 6, text=level_name(k), fill=self.theme('text'),
+                          font=('Consolas', 18, 'bold'))
+            count = len(level.cells)
+            c.create_text(x + WORLD_BOX / 2, y + WORLD_BOX - 11, text=f'{count} cell' + ('' if count == 1 else 's'),
+                          fill=self.theme('dim_text'), font=('Segoe UI', 8))
+        wide = max(x for x, _ in spots) - self.world_min[0]
+        tall = max(y for _, y in spots) - self.world_min[1]
+        c.config(scrollregion=(0, 0, 2 * WORLD_GAP + wide * WORLD_STEP + WORLD_BOX, 2 * WORLD_GAP + tall * WORLD_STEP + WORLD_BOX))
+        self.update_meter()
+
+    def world_level_at(self, event):
+        """The level whose square is under the mouse in the world view, or None."""
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        for k in range(len(self.levels)):
+            ox, oy = self.world_origin(k)
+            if ox <= x <= ox + WORLD_BOX and oy <= y <= oy + WORLD_BOX:
+                return k
+        return None
+
+    def on_world_press(self, event):
+        k = self.world_level_at(event)
+        if k is not None and self.tool == TEST:   # the test tool tests a whole level
+            level = self.levels[k]
+            near = (level.find(STARTS) or [sorted_cells(level.cells)[0]])[0][:2]
+            self.world_press = None
+            self.ask_test(k, set(level.cells), near, event)
+            return
+        self.world_press = None if k is None else {'number': k, 'from': (event.x, event.y), 'start': self.world_origin(k),
+                                                   'at': self.world_origin(k), 'dragged': False}
+
+    def on_world_drag(self, event):
+        press = self.world_press
+        if not press:
+            return
+        dx, dy = event.x - press['from'][0], event.y - press['from'][1]
+        press['dragged'] = press['dragged'] or abs(dx) + abs(dy) > 4   # (a click that wobbles is still a click)
+        if press['dragged']:
+            press['at'] = (press['start'][0] + dx, press['start'][1] + dy)
+            self.redraw()
+
+    def on_release(self, _event):
+        """In the world view: a click opens the level; a drag puts it on the nearest free grid spot."""
+        press, self.world_press = self.world_press, None
+        if not self.world_view or not press:
+            return
+        k = press['number']
+        if not press['dragged']:
+            self.open_level(k)
+            return
+        x, y = press['at']
+        spot = (round((x - WORLD_GAP) / WORLD_STEP) + self.world_min[0], round((y - WORLD_GAP) / WORLD_STEP) + self.world_min[1])
+        others = [level for j, level in enumerate(self.levels) if j != k]
+        if spot != self.levels[k].spot:
+            self.remember()
+            self.levels[k].spot = spot if spot not in {level.spot for level in others} else free_spot(others, spot)
+            self.mark_dirty()
+        self.redraw()
+
+    def ask_delete_level(self, number):
+        later = ' The levels after it move up a letter.' if number < len(self.levels) - 1 else ''
+        if not messagebox.askyesno('Delete level', f'Delete level {level_name(number)} and everything in it? The gates '
+                                                   f'leading to it, in other levels, go too.{later}'):
+            return
+        self.remember()
+        delete_level(self.levels, number)
+        self.current = 0 if self.current == number else self.current - (self.current > number)
+        self.redraw()
+        self.mark_dirty()
+
+    def ask_test(self, number, chosen, near, event):
+        """Asks how the test player starts, then builds and runs the test: of these cells of level 'number',
+        with the rooms their gates lead to in other levels (see test_world). near: the cell clicked."""
+        level = self.levels[number]
+        chosen = sorted(chosen, key=lambda c: (c[1], c[0]))
+        start = next(((x, y, i) for x, y in chosen for i, c in enumerate(level.cells[(x, y)]) if c in STARTS), None)
+        if not start:                       # no start in these cells: the empty square nearest that one's middle
             squares = sorted(range(SIZE * SIZE), key=lambda i: abs(i % SIZE - 4) + abs(i // SIZE - 4))
-            start = (cx, cy, next((i for i in squares if self.cells[(cx, cy)][i] == EMPTY), 40))
+            start = near + (next((i for i in squares if level.cells[near][i] == EMPTY), 40),)
+        others = sorted({to for square, to in ((s, level.gates[level.at(s)]) for s in level.exits) if square[:2] in chosen})
         bg, text, field = self.theme('bar'), self.theme('text'), self.theme('field')
         win = self.popup('Test', event)
         names = ', '.join(f'({x}, {y})' for x, y in chosen)
-        tk.Label(win, text=f'Test cell{"s" if len(chosen) > 1 else ""} {names}', padx=10, pady=8, bg=bg, fg=text).pack()
+        what = f'level {level_name(number)}' if len(chosen) == len(level.cells) and len(chosen) > 1 else \
+            f'cell{"s" if len(chosen) > 1 else ""} {names}' + (f' of level {level_name(number)}' if len(self.levels) > 1 else '')
+        if others:
+            what += ', with the rooms its gates lead to in level' + ('s ' if len(others) > 1 else ' ') + \
+                ', '.join(level_name(k) for k in others)
+        tk.Label(win, text=f'Test {what}', padx=10, pady=8, bg=bg, fg=text, wraplength=420, justify='left').pack()
         form = tk.Frame(win, padx=10, bg=bg)
         form.pack()
         settings = self.test_settings
@@ -1607,7 +2345,7 @@ class LevelMaker(tk.Tk):
             for column, widget in enumerate(widgets, 1):
                 widget.grid(row=r, column=column, sticky='w', padx=2, pady=2)
 
-        def number(name, value, low, high):
+        def spinner(name, value, low, high):
             fields[name] = tk.StringVar(value=str(value))
             return tk.Spinbox(form, from_=low, to=high, textvariable=fields[name], **spin)
 
@@ -1615,10 +2353,10 @@ class LevelMaker(tk.Tk):
         start_cell = ttk.Combobox(form, values=cell_names, state='readonly', width=8)
         start_cell.set(f'{start[0]}, {start[1]}')
         row(0, 'Start in cell', [start_cell])
-        row(1, 'Start on square', [number('x', start[2] % SIZE, 0, SIZE - 1), number('y', start[2] // SIZE, 0, SIZE - 1)])
-        row(2, 'Health', [number('health', settings['health'], 1, self.looks.number('MAX_HP', 9))])
-        row(3, 'Keys', [number('keys', settings['keys'], 0, 99)])
-        row(4, 'Swords (8s)', [number('swords', settings['swords'], 0, 2)])
+        row(1, 'Start on square', [spinner('x', start[2] % SIZE, 0, SIZE - 1), spinner('y', start[2] // SIZE, 0, SIZE - 1)])
+        row(2, 'Health', [spinner('health', settings['health'], 1, self.looks.number('MAX_HP', 9))])
+        row(3, 'Keys', [spinner('keys', settings['keys'], 0, 99)])
+        row(4, 'Swords (8s)', [spinner('swords', settings['swords'], 0, 2)])
         powers = {}
         for k, (name, _) in enumerate(n for n in self.kinds if n[0] != 'IMMACULACY'):   # health covers that one
             powers[name] = tk.BooleanVar(value=name in settings['power_ups'])
@@ -1633,17 +2371,17 @@ class LevelMaker(tk.Tk):
                 return
             cell = tuple(int(n) for n in start_cell.get().split(','))
             square = values['y'] * SIZE + values['x']
-            if not (0 <= values['x'] < SIZE and 0 <= values['y'] < SIZE) or self.cells[cell][square] not in (EMPTY, 'u'):
+            if not (0 <= values['x'] < SIZE and 0 <= values['y'] < SIZE) or level.cells[cell][square] not in EMPTY + STARTS:
                 messagebox.showerror('Test', 'Start the player on an empty square.')
                 return
             settings.update(health=values['health'], keys=values['keys'], swords=values['swords'],
                             power_ups={name for name, var in powers.items() if var.get()})
             win.destroy()
-            self.run_test(set(chosen), (cell[0], cell[1], square))
+            self.run_test(number, set(chosen), (cell[0], cell[1], square))
 
         self.popup_buttons(win, 'Test', go)
 
-    def run_test(self, chosen, start):
+    def run_test(self, number, chosen, start):
         """Builds the test copy of the game, one step at a time (the popup at the top right
         shows which), then starts it (it opens your browser)."""
         if not os.path.isdir(os.path.join(SIMULATOR, 'esp32')):
@@ -1658,8 +2396,8 @@ class LevelMaker(tk.Tk):
         self.show_progress('Getting the test level ready', 0)
         self.update_idletasks()               # (so the popup shows while the files are copied)
         settings = self.test_settings
-        level, powers = test_level(self.cells, self.powers, chosen, start)
-        self.build_queue, self.test_program = prepare_test(level, powers, settings['keys'], settings['health'],
+        levels = test_world(self.levels, number, chosen, start)
+        self.build_queue, self.test_program = prepare_test(levels, settings['keys'], settings['health'],
                                                            settings['swords'],
                                                            [n for n, _ in self.kinds if n in settings['power_ups']])
         self.build_total, self.build_done = len(self.build_queue), 0
@@ -1749,44 +2487,77 @@ class LevelMaker(tk.Tk):
                 question = f'Delete these {len(chosen)} cells? {len(full)} of them have blocks in them.'
             if not messagebox.askyesno('Delete', question):
                 return
+        self.delete_cells_now(chosen)
+
+    def delete_cells_now(self, chosen):
         self.remember()                     # one undo brings them all back
+        self.remove_gates([s for s in self.edited.find(GATES) if s[:2] in chosen])
         for cx, cy in chosen:
             del self.cells[(cx, cy)]
             self.powers = {key: name for key, name in self.powers.items() if key[:2] != (cx, cy)}
             self.test_cells.discard((cx, cy))
-        self.delete_cells -= chosen
+        self.delete_cells -= set(chosen)
         self.redraw()
         self.mark_dirty()
 
+    def remove_gates(self, squares):
+        """Gate squares leaving the level being edited (see remove_gate): ones in the other level that led
+        to them lead to another one here, and if one was the last of its gate here, that gate's squares
+        there go too. A notice says what changed there."""
+        moved, gone = {}, {}
+        for square in squares:
+            gate = self.edited.at(square)
+            for k, there, removed in remove_gate(self.levels, self.current, square):
+                (gone if removed else moved).setdefault((gate, k), []).append(there)
+            self.set_square(*square, EMPTY)
+        notes = [f'{len(v)} gate {gate} in level {level_name(k)} went too (gate {gate} no longer joins the two levels)'
+                 for (gate, k), v in gone.items()]
+        notes += [f'{len(v)} gate {gate} in level {level_name(k)} that led there leads to another {gate} here now '
+                  '(right-click it there to choose which)' for (gate, k), v in moved.items()]
+        if notes:
+            self.tell('. '.join(notes) + '.')
+
     def on_right_click(self, event):
+        menu = tk.Menu(self, tearoff=0)
+        if self.world_view:
+            k = self.world_level_at(event)
+            if k is None:
+                return
+            menu.add_command(label=f'Edit level {level_name(k)}', command=lambda: self.open_level(k))
+            if k > 0:                       # (the game starts in A, so there's always an A)
+                menu.add_separator()
+                menu.add_command(label=f'Delete level {level_name(k)}', command=lambda: self.ask_delete_level(k))
+            menu.tk_popup(event.x_root, event.y_root)
+            return
         spot = self.spot(event)
         if not spot or spot[:2] not in self.cells:
             return
         cx, cy, i = spot
-        menu = tk.Menu(self, tearoff=0)
         menu.add_command(label='Clear this square', command=lambda: self.clear_square(cx, cy, i))
         menu.add_command(label=f'Clear cell ({cx}, {cy})', command=lambda: self.clear_cell(cx, cy))
         menu.add_separator()
-        menu.add_command(label=f'Delete cell ({cx}, {cy})', command=lambda: self.delete_cell(cx, cy))
+        menu.add_command(label=f'Delete cell ({cx}, {cy})', command=lambda: self.delete_cells_now([(cx, cy)]))
+        gate = self.cells[(cx, cy)][i]
+        if gate in self.edited.gates:
+            to = self.edited.gates[gate]
+            menu.add_separator()
+            menu.add_command(label=f'Go to level {level_name(to)}, where it leads', command=lambda: self.open_level(to))
+            if len(self.levels[to].find(gate)) > 1:
+                menu.add_command(label=f'Choose which {gate} in level {level_name(to)} it leads to',
+                                 command=lambda: self.ask_gate_exit((cx, cy, i), event))
+            menu.add_command(label=f'Remove this gate', command=lambda: self.clear_square(cx, cy, i))
         menu.tk_popup(event.x_root, event.y_root)
 
     def clear_square(self, cx, cy, i):
         self.remember()
+        self.remove_gates([(cx, cy, i)] if self.cells[(cx, cy)][i] in GATES else [])
         self.set_square(cx, cy, i, EMPTY)
 
     def clear_cell(self, cx, cy):
         self.remember()
+        self.remove_gates([s for s in self.edited.find(GATES) if s[:2] == (cx, cy)])
         for i in range(SIZE * SIZE):
             self.set_square(cx, cy, i, EMPTY)
-
-    def delete_cell(self, cx, cy):
-        self.remember()
-        del self.cells[(cx, cy)]
-        self.test_cells.discard((cx, cy))
-        self.delete_cells.discard((cx, cy))
-        self.powers = {key: name for key, name in self.powers.items() if key[:2] != (cx, cy)}
-        self.redraw()
-        self.mark_dirty()
 
     def on_wheel(self, event):
         steps = -40 if event.delta > 0 else 40
@@ -1820,12 +2591,12 @@ class LevelMaker(tk.Tk):
         if not path:
             return
         try:
-            self.cells, self.powers = read_level(path)
+            levels = read_level(path)
         except (OSError, ValueError) as error:
             messagebox.showerror('Could not open level', str(error))
             return
-        self.path, self.dirty, self.history = path, False, []
-        self.redraw()
+        self.levels, self.path, self.dirty, self.history = levels, path, False, []
+        self.open_level(0)
         self.update_title()
 
     def save_file(self):
@@ -1836,7 +2607,7 @@ class LevelMaker(tk.Tk):
         if not path:
             return False
         try:
-            write_level(path, self.cells, self.powers)
+            write_level(path, self.levels)
         except OSError as error:
             messagebox.showerror('Could not save level', str(error))
             return False
@@ -1845,16 +2616,17 @@ class LevelMaker(tk.Tk):
         return True
 
     def export(self):
-        problem = level_problems(self.cells, self.powers, self.kinds)
+        problem = level_problems(self.levels, self.kinds)
         if problem:
             messagebox.showerror('Level not exported', problem)
             return
         try:
-            export_to_header(self.cells, self.powers)
+            export_to_header(self.levels)
         except (OSError, ValueError) as error:
             messagebox.showerror('Could not export', str(error))
             return
-        messagebox.showinfo('Exported', f'The level is now in {LEVEL_H}.\nUpload the sketch to play it.')
+        what = 'level is' if len(self.levels) == 1 else f'world ({len(self.levels)} levels) is'
+        messagebox.showinfo('Exported', f'The {what} now in {LEVEL_H}.\nUpload the sketch to play it.')
 
     def quit_app(self):
         if self.okay_to_lose_changes():

@@ -61,6 +61,7 @@ enum {
   SCR_HEALTH,    // IMMACULACY's health counter
   SCR_PICTURE,   // a still picture, like the sword icon
   SCR_DEAD,      // you died: the scoreboard, or "MOVE" if you're alone
+  SCR_GATE,      // someone walked into a gate: who's going (see Gates)
 };
 const int TEXT_COLUMNS = 256;        // the longest scrolling text, in columns (about 50 letters)
 
@@ -91,6 +92,19 @@ struct Input {
   unsigned long lastRunStep;
 };
 
+// Some of the world's '9's and '8's, by number (see PICKUPS in level.h): one bit each
+struct ItemSet {
+  uint8_t bits[(WORLD_PICKUPS + 7) / 8 + 1];
+  bool has(int item) const { return bits[item / 8] & (1 << (item % 8)); }
+  void add(int item) { bits[item / 8] |= 1 << (item % 8); }
+  bool any() const {
+    for (uint8_t b : bits) {
+      if (b) return true;
+    }
+    return false;
+  }
+};
+
 // Everything a player has picked up from '9's and '8's. It's theirs alone: when they die
 // while others play on, it's left in a pile only they can see (see dropBelongings), and if
 // nobody plays on, the world resets. So nothing is ever just lost.
@@ -98,9 +112,13 @@ struct Upgrades {
   bool blast, aegis, lightning, run, ghost, lunge;   // power-ups from '9's
   int nines;                         // how many '9's
   int swords;                        // how many '8's: 0 = hit in front, 1 = spin, 2+ = all eight squares
-  bool taken[NUM_PICKUPS > 0 ? NUM_PICKUPS : 1];   // '9's and '8's (by number) whose squares they've used up
-  bool holding[NUM_PICKUPS > 0 ? NUM_PICKUPS : 1]; // ...and which ones they're carrying right now
+  ItemSet taken;                     // '9's and '8's (in any level) whose squares they've used up
+  ItemSet holding;                   // ...and which ones they're carrying right now
 };
+
+// What a player had when they came into the level: if everyone dies there, they start
+// it over with this (see restartLevel)
+struct Kit { Upgrades up; int maxHp, keys; };
 
 struct Player {
   bool inUse;                        // this slot belongs to someone
@@ -109,6 +127,7 @@ struct Player {
   int cell, x, y, faceX, faceY;
   int hp, maxHp, keys;
   Upgrades up;
+  Kit entered;                       // ...and what they had when they came into this level
   int deaths;                        // since they joined
   int kills;                         // enemies and players they've finished off, since they joined
   int lastScore;                     // their score just before they last died (see score())
@@ -119,6 +138,8 @@ struct Player {
   unsigned long shieldUpAt;          // when it was raised
   bool hasPrev;                      // where you were before this square (for knockback),
   int prevCell, prevX, prevY;        // unless you got here by teleporting
+  bool voting, going;                // asked about a gate (see Gates), and going through it
+  int screenBefore;                  // ...and the screen they were on when asked
   bool ghost;
   int ghostX, ghostY, ghostMoves;
   bool swinging;
@@ -136,34 +157,39 @@ struct Player {
 // =====================================================================
 // State
 // =====================================================================
-char tiles[NUM_CELLS][CELL_SIZE];             // live copy of LEVEL: doors open, enemies die, items go
-uint8_t pickupId[NUM_CELLS][CELL_SIZE];       // '9's and '8's, kept apart from tiles (the floor under them is just
-                                              // floor): 0 = none, otherwise the pickup's number + 1
-char pickupKind[NUM_PICKUPS > 0 ? NUM_PICKUPS : 1];       // '9' or '8', by number
-int16_t pickupCell[NUM_PICKUPS > 0 ? NUM_PICKUPS : 1];    // ...and where it came from (for a '9's power-up)
-uint8_t pickupSquare[NUM_PICKUPS > 0 ? NUM_PICKUPS : 1];
-int8_t enemyHp[NUM_CELLS][CELL_SIZE];
+// The level being played: the only one in RAM. Everything about it is sized to the
+// biggest level (LARGEST, worked out in level.h), so any of them fits.
+const Level* level;                           // which one it is (in LEVELS)...
+int levelNumber;
+int numRooms;                                 // ...and how many rooms it has
+char tiles[LARGEST.rooms][CELL_SIZE];         // live copy of its rooms: doors open, enemies die, items go
+uint8_t pickupId[LARGEST.rooms][CELL_SIZE];   // '9's and '8's, kept apart from tiles (the floor under them is just
+                                              // floor): 0 = none, otherwise its number in this level + 1
+int firstPickup;                              // ...and this level's first one's number in the world (see PICKUPS)
+int8_t tileHp[LARGEST.rooms][CELL_SIZE];      // health of what's on each square: enemies, and 'o'
 
 // What a player leaves behind when they die (or leave) while others play on: keys, for
 // anyone, and when they die, the '9's and '8's they were carrying (one bit per pickup
-// number), which only their owner sees and can pick up
+// number), which only their owner sees and can pick up. A pile stays in its level, even
+// while another level is being played, until the whole game starts over.
 const int MAX_PILES = 32;
 struct Pile {
   bool active;
+  int level, visit;                  // the level it's in, and which time there (see enterLevel)
   int cell, square, keys;
   int owner;                         // whose '9's and '8's are in it (-1 = nobody's: just keys)
   unsigned long made;
-  uint8_t items[(NUM_PICKUPS + 7) / 8 + 1];
+  ItemSet items;
 };
 Pile piles[MAX_PILES];
-unsigned long guardFrom[NUM_CELLS];           // every H in a room has its silver shield up from this time...
-unsigned long guardUntil[NUM_CELLS];          // ...until this one (they're always alerted together)
-// When each enemy last shot or stepped. Enemies only act in rooms that are awake (with a
-// player in them, or an awake 'b'), so there's one set of timers per player and per 'b',
-// lent to whichever rooms are awake.
-const int MAX_AWAKE = MAX_PLAYERS + NUM_HUNTERS;
+unsigned long guardFrom[LARGEST.rooms];       // every H in a room has its silver shield up from this time...
+unsigned long guardUntil[LARGEST.rooms];      // ...until this one (they're always alerted together)
+// When each square last acted: an enemy shot or stepped, or a 'q' was hit. Only rooms that
+// are awake (with a player in them, or an awake 'b') act, so there's one set of timers per
+// player and per 'b', lent to whichever rooms are awake.
+const int MAX_AWAKE = MAX_PLAYERS + LARGEST.hunters;
 unsigned long lastAct[MAX_AWAKE][CELL_SIZE];
-int8_t roomSlot[NUM_CELLS];                   // which set of lastAct a room is using (-1 = asleep)
+int8_t roomSlot[LARGEST.rooms];               // which set of lastAct a room is using (-1 = asleep)
 unsigned long pinkSpreadAt[MAX_AWAKE];        // when each awake room's 'p' spread next (by roomSlot)
 uint8_t guardShot[MAX_AWAKE][(CELL_SIZE + 7) / 8];   // has each red H had its shot this turn? (one bit a square)
 
@@ -186,27 +212,40 @@ struct Hunter {
   unsigned long routeAt;
 };
 unsigned long routesPlanned;                  // how many whole routes have been planned (for testing)
-Hunter hunters[NUM_HUNTERS > 0 ? NUM_HUNTERS : 1];
+Hunter hunters[LARGEST.hunters > 0 ? LARGEST.hunters : 1];
 int numHunters;
 
-// Entrances (see countEntrances in level.h), and 'b's route-planning scratch for each:
-// the best cost found to reach it, where that came from, and whether it's done.
-struct Entrance { int16_t cell; uint8_t square; int16_t across; };
-Entrance entrances[NUM_ENTRANCES > 0 ? NUM_ENTRANCES : 1];
-uint16_t routeCost[NUM_ENTRANCES + 1];        // the last slot is the goal
-int16_t routeFrom[NUM_ENTRANCES + 1];         // -1 = straight from the hunter
-int16_t routeHeap[NUM_ENTRANCES + 1];         // entrances still to look at, most promising first
-int16_t routeSlot[NUM_ENTRANCES + 1];         // each one's place in routeHeap (-1 = not in it, -2 = done)
+// Entrances (see forEachEntrance in level.h): a run of squares along one side of a room,
+// and the entrance across from it in the next room. And 'b's route-planning scratch for
+// each: the best cost found to reach it, where that came from, and whether it's done.
+struct Entrance { int16_t cell; uint8_t side, from, to; int16_t across; };
+Entrance entrances[LARGEST.entrances > 0 ? LARGEST.entrances : 1];
+int numEntrances;
+uint16_t routeCost[LARGEST.entrances + 1];    // the last slot is the goal
+int16_t routeFrom[LARGEST.entrances + 1];     // -1 = straight from the hunter
+int16_t routeHeap[LARGEST.entrances + 1];     // entrances still to look at, most promising first
+int16_t routeSlot[LARGEST.entrances + 1];     // each one's place in routeHeap (-1 = not in it, -2 = done)
 uint16_t roomCost[CELL_SIZE];                 // one room's search: cost to each square...
 int8_t roomFrom[CELL_SIZE];                   // ...and the square it came from
-bool roomAwake[NUM_CELLS];                    // a room only runs while a player is in it
+bool roomAwake[LARGEST.rooms];                // a room only runs while a player is in it
 
-Mover movers[NUM_MOVERS > 0 ? NUM_MOVERS : 1];   // sized to the level (see countMovers() in level.h)
+Mover movers[LARGEST.movers > 0 ? LARGEST.movers : 1];
 int numMovers = 0;
 Shot shots[MAX_SHOTS];
 Player players[MAX_PLAYERS];
 
-int startCell, startX, startY;                // where the 'u' is
+// Spawning: where players join and come back after dying (see spawnPlayer). When a level
+// is loaded by a gate, it's that gate, until someone finds the room with the 'u' (home);
+// then it's the 'u'. A 'U' is where they spawn from the start, and gates lead to it too.
+int spawnCell, spawnX, spawnY;
+int homeCell = -1, homeX, homeY;              // the 'u' nobody has found yet (-1 = none)
+struct Spot { int cellX, cellY, x, y; };     // a square of a level, by its room's grid position
+const Spot NO_SPOT = {0, 0, -1, -1};
+Spot arrivedAt;                               // the gate everyone came into this level by (NO_SPOT: the game started here)
+int visit;                                    // counts every time a level is entered
+// Gates: someone walked into one, and everyone is deciding whether to go through it
+struct GateVote { bool open; int toLevel; Spot to; bool travel; };   // travel: everyone's going, at the next frame
+GateVote vote;
 bool worldReset;                              // everyone died this frame: stop what you're doing
 Screen idleScreen;                            // what the device shows when nobody has joined
 unsigned long lastFrame, lastMoverStep;
@@ -228,27 +267,40 @@ unsigned long lastGlint;
 // Contents (everything below, in order)
 // =====================================================================
 // Power-ups
-void collectPowerup(Player& p);
 void givePowerUp(Player& p, PowerUp power, bool announce);
 const char* powerUpName(PowerUp power);
-const PowerUpSpot* powerUpAt(int cell, int x, int y);
+int gainItem(Player& p, int item, bool announce);
 // World
 void resetWorld();
+void enterLevel(int number, Spot arrival);
+void restartLevel();
+void loadLevel(int number);
+void findStarts(Spot arrival);
+bool findTile(char t, int& cell, int& x, int& y);
 void resetPlayer(Player& p);
 void spawnPlayer(Player& p);
 void updateRooms();
 void resetIfEmpty();
 bool anyoneInWorld();
+// Gates
+void enterGate(Player& p, int cell, int x, int y);
+bool asked(const Player& p);
+void askAboutGate(Player& p, bool going);
+void changeMind(Player& p);
+void countVotes();
+void endVote();
+void travel();
 // Squares
 char& tileAt(int cell, int x, int y);
 bool inBounds(int x, int y);
-int findCell(int cx, int cy);
 bool moverAt(int cell, int x, int y);
 Player* playerAt(int cell, int x, int y);
+int itemAt(int cell, int i);
 char seenAt(const Player& viewer, int cell, int x, int y);
 unsigned long& actTimer(int cell, int i);
 bool walkable(int cell, int x, int y);
 bool bareFloor(int cell, int x, int y);
+bool canWalkThrough(char t);
 int nearestFreeSquare(int cell, int x, int y);
 bool nextSquare(int cell, int x, int y, int dx, int dy, int& toCell, int& toX, int& toY);
 Player* shieldAt(int cell, int x, int y);
@@ -289,9 +341,7 @@ void dropBelongings(Player& p, bool upgradesToo);
 void forgetPiles(const Player& p);
 Pile* pileAt(int cell, int i);
 Pile* pileSeen(const Player& viewer, int cell, int i);
-bool pileHas(const Pile& pile, int item);
-bool pileHasItems(const Pile& pile);
-void takePile(Player& p, Pile& pile, bool keysToo);
+void takePile(Player& p, Pile& pile, bool keysToo, bool announce = true);
 int score(const Player& p);
 // Ghost
 void startGhost(Player& p);
@@ -306,7 +356,7 @@ bool swordOn(const Player& p, int x, int y);
 void updateSwing(Player& p);
 void swingHits(Player& p, int x, int y);
 // Enemies
-void damageEnemy(int cell, int x, int y, int damage, int by);
+void damageTile(int cell, int x, int y, int damage, int by);
 void updateEnemies(int cell);
 int dirTowards(int x, int y, int tx, int ty);
 bool shootAtLinedUp(int cell, int i, bool seesGhosts, bool ignoresGhosting);
@@ -322,6 +372,10 @@ void guardTurn(int cell, int i, unsigned long now);
 bool guardHasShot(int cell, int i);
 void setGuardShot(int cell, int i, bool shot);
 void spreadPink(int cell);
+// Switches ('q' and 'Q')
+void switchOn(int cell, int i);
+void updateSwitches(int cell, bool emptied);
+void crushIn(int cell, int x, int y);
 // Hunters ('b')
 Hunter* hunterAt(int cell, int x, int y);
 void updateHunters();
@@ -336,8 +390,13 @@ void sweepOn(Hunter& h);
 bool trySweep(Hunter& h, int firstDir);
 bool swordComing(int cell, int x, int y);
 bool hunterSafe(const Hunter& h, const uint8_t danger[CELL_SIZE], int cell, int x, int y, unsigned long ms);
+const Player* cornerSword(int cell, int x, int y);
 int hunterCost(int cell, int i);
-void searchRoom(int cell, int from);
+void searchRoom(int cell, int from, const Entrance* through = nullptr);
+int alongEntrance(const Entrance& e, int square);
+int crossAt(const Entrance& e, int k);
+bool canCross(const Entrance& e, int k);
+uint16_t reachCost(const Entrance& e, int& square);
 void predictMovers(int cell, int ticks, uint8_t danger[CELL_SIZE]);
 int moverTicksWithin(unsigned long ms);
 bool hunterTryStep(Hunter& h, int cell, int square, unsigned long interval);
@@ -391,7 +450,7 @@ uint32_t tileColor(char t, int x, int y);
 uint32_t pileColor(const Pile& pile, const Player& viewer);
 void drawRoom(const Player& viewer, uint32_t out[CELL_SIZE]);
 void drawScreen(const Player* viewer, const Screen& s, uint32_t out[CELL_SIZE]);
-void drawScores(const Player& viewer, uint32_t out[CELL_SIZE]);
+void drawScores(const Player& viewer, uint32_t out[CELL_SIZE], bool gateBoard);
 void drawGlyph(uint32_t out[CELL_SIZE], char c, uint32_t color);
 const Glyph* findGlyph(char c);
 // Sound
@@ -422,17 +481,19 @@ bool gameUpdate() {
   if (millis() - lastFrame < FRAME_MS) return false;
   lastFrame = millis();
   worldReset = false;
+  if (vote.travel) travel();              // (here, between frames, so nothing is half done)
 
   updateTextures();
   updateScreen(nullptr, idleScreen);
   for (Player& p : players) {
     if (p.inUse) updatePlayer(p);
   }
+  if (vote.open) return true;             // the world waits while everyone decides about a gate
   updateRooms();
 
   bool moversDue = millis() - lastMoverStep >= MOVER_STEP_MS;
   if (moversDue) lastMoverStep = millis();
-  for (int c = 0; c < NUM_CELLS && !worldReset; c++) {
+  for (int c = 0; c < numRooms && !worldReset; c++) {
     if (!roomAwake[c]) continue;
     if (moversDue) updateMovers(c);
     if (!worldReset) updateEnemies(c);
@@ -450,6 +511,7 @@ int addPlayer() {
     p.inUse = true;
     p.id = id;
     resetPlayer(p);
+    p.entered = {p.up, p.maxHp, p.keys};   // (joining partway through a level: with nothing)
     showText(p, "MOVE", false);
     return id;
   }
@@ -466,6 +528,7 @@ void removePlayer(int id) {
   for (Shot& s : shots) {                 // the next player to get this id shouldn't inherit these
     if (s.byPlayer == id) s.byPlayer = -1;
   }
+  if (vote.open) countVotes();            // (without them, everyone left might be going, or nobody)
   resetIfEmpty();
 }
 
@@ -501,13 +564,8 @@ namespace {
 
 // =====================================================================
 // Power-ups: what each kind of '9' does. Which '9' gives which one is set
-// in Gambeson Level Maker, and stored in the POWER_UPS list in level.h.
+// in Gambeson Level Maker, and stored in each level's POWER_UPS list in level.h.
 // =====================================================================
-void collectPowerup(Player& p) {
-  const PowerUpSpot* spot = powerUpAt(p.cell, p.x, p.y);
-  if (spot) givePowerUp(p, spot->power, true);
-}
-
 // What each power-up is called on screen
 const char* powerUpName(PowerUp power) {
   switch (power) {
@@ -550,33 +608,86 @@ void givePowerUp(Player& p, PowerUp power, bool announce) {
   if (announce) showText(p, powerUpName(power), power == POWER_IMMACULACY);
 }
 
-// Which power-up the '9' on this square gives, or null if it isn't in POWER_UPS
-const PowerUpSpot* powerUpAt(int cell, int x, int y) {
-  for (const PowerUpSpot& spot : POWER_UPS) {
-    if (spot.cellX == LEVEL[cell].x && spot.cellY == LEVEL[cell].y && spot.x == x && spot.y == y) return &spot;
+// Gives you a '9' or an '8', by its number in the world (see PICKUPS in level.h): a sword
+// upgrade, or a '9' and its power-up. announce: show what it was (and pause you). Returns
+// the power-up it gave, or -1.
+int gainItem(Player& p, int item, bool announce) {
+  p.up.taken.add(item);
+  p.up.holding.add(item);
+  const Pickup& what = PICKUPS.at[item];
+  if (what.kind == T_SWORD) {
+    p.up.swords++;
+    if (announce) showPicture(p, SWORD_ICON);
+    return -1;
   }
-  return nullptr;
+  p.up.nines++;
+  if (what.power >= 0) givePowerUp(p, (PowerUp)what.power, announce);
+  return what.power;
 }
 
 // =====================================================================
 // World
 // =====================================================================
-// Reloads every room from LEVEL (happens when nobody is left in the world)
+// The whole game starts over (when everyone has left): the first level, every level as
+// it was built, and every pile gone
 void resetWorld() {
+  endVote();
+  for (Pile& pile : piles) pile.active = false;
+  for (Player& p : players) {
+    p.keys = 0;
+    p.up = Upgrades();
+  }
+  enterLevel(0, NO_SPOT);
+  worldReset = true;
+}
+
+// Everyone comes into a level: by a gate (arrival: its square), or NO_SPOT as the game starts.
+// What each player has now is what they'll start it over with, if they all die here.
+void enterLevel(int number, Spot arrival) {
+  loadLevel(number);
+  arrivedAt = arrival;
+  visit++;
+  findStarts(arrival);
+  for (Player& p : players) p.entered = {p.up, p.maxHp, p.keys};
+}
+
+// Everyone died: the level starts over from where they came into it, with everything in
+// it as it was built, and everyone with what they had then, at full health. Piles left
+// here on an earlier visit stay (what's in them isn't in anyone's kit); newer ones go.
+void restartLevel() {
+  endVote();
+  for (Pile& pile : piles) {
+    if (pile.level == levelNumber && pile.visit == visit) pile.active = false;
+  }
+  loadLevel(levelNumber);
+  findStarts(arrivedAt);
+  for (Player& p : players) {
+    p.up = p.entered.up;
+    p.hp = p.maxHp = p.entered.maxHp;
+    p.keys = p.entered.keys;
+  }
+  worldReset = true;
+}
+
+// Copies a level from storage into RAM, as it was built: whatever level was there is gone
+// (its doors close again, its enemies come back). Who's taken which '9's and '8's isn't
+// part of a level, so those stay taken.
+void loadLevel(int number) {
+  level = &LEVELS[number];
+  levelNumber = number;
+  numRooms = level->numRooms;
+  firstPickup = FIRST_PICKUP.at[number];
   numMovers = 0;
   numHunters = 0;
   int pickupCount = 0;
-  for (int c = 0; c < NUM_CELLS; c++) {
+  for (int c = 0; c < numRooms; c++) {
     roomAwake[c] = false;
     roomSlot[c] = -1;
     guardFrom[c] = guardUntil[c] = 0;
     for (int i = 0; i < CELL_SIZE; i++) {
-      char t = LEVEL[c].map[i];
+      char t = level->rooms[c].map[i];
       int x = i % WIDTH, y = i / WIDTH;
-      if (t == T_PLAYER) {
-        startCell = c; startX = x; startY = y;
-        t = T_EMPTY;
-      }
+      if (isStart(t)) t = T_EMPTY;       // (findStarts reads those from the map)
       if (isMover(t)) {
         bool horizontal = (t == T_MOVER_X || t == T_PHASER_X);
         bool phases = (t == T_PHASER_X || t == T_PHASER_Y);
@@ -585,10 +696,7 @@ void resetWorld() {
         t = T_EMPTY;
       }
       pickupId[c][i] = 0;
-      if (isPickup(t)) {
-        pickupKind[pickupCount] = t;
-        pickupCell[pickupCount] = c;
-        pickupSquare[pickupCount] = i;
+      if (isPickup(t)) {                  // numbered in the same order as PICKUPS in level.h
         pickupId[c][i] = ++pickupCount;
         t = T_EMPTY;
       }
@@ -597,42 +705,75 @@ void resetWorld() {
         h = Hunter();
         h.alive = true;
         h.cell = c;
-        h.x = i % WIDTH;
-        h.y = i / WIDTH;
+        h.x = x;
+        h.y = y;
         h.hp = HUNTER_HP;
         h.routeExit = -2;
         h.hurtBy = NOBODY;
         t = T_EMPTY;
       }
       tiles[c][i] = t;
-      enemyHp[c][i] = hasHealth(t) ? ENEMY_HP : 0;
+      tileHp[c][i] = hasHealth(t) ? ENEMY_HP : t == T_SHOT_DOOR ? SHOT_DOOR_HP : 0;
     }
   }
-  int n = 0;                              // the entrances, in the same order as countEntrances()
-  for (int c = 0; c < NUM_CELLS; c++) {
-    for (int side = 0; side < 4; side++) {
-      int other = levelCell(LEVEL[c].x + SIDE_DX[side], LEVEL[c].y + SIDE_DY[side]);
-      if (other < 0) continue;
-      for (int k = 0; k < WIDTH; k++) {
-        int here = edgeSquare(side, k), there = edgeSquare((side + 2) % 4, k);
-        if (!everPassable(LEVEL[c].map[here]) || !everPassable(LEVEL[other].map[there])) continue;
-        entrances[n++] = {(int16_t)c, (uint8_t)here, (int16_t)(other * CELL_SIZE + there)};   // across: fixed below
-      }
+  numEntrances = 0;                       // the entrances, in level.h's order (so, room by room)...
+  forEachEntrance(*level, [](int c, int side, int from, int to, int other) {
+    entrances[numEntrances++] = {(int16_t)c, (uint8_t)side, (uint8_t)from, (uint8_t)to, (int16_t)other};   // across: below
+  });
+  for (int e = 0; e < numEntrances; e++) {   // ...and which is across from each (among the other room's)
+    Entrance& here = entrances[e];
+    int other = here.across, low = 0, high = numEntrances;
+    while (low < high) {
+      int middle = (low + high) / 2;
+      if (entrances[middle].cell < other) low = middle + 1;
+      else high = middle;
     }
-  }
-  for (int e = 0; e < NUM_ENTRANCES; e++) {   // across: which entrance is on the other side
-    int other = entrances[e].across / CELL_SIZE, there = entrances[e].across % CELL_SIZE;
-    for (int f = 0; f < NUM_ENTRANCES; f++) {
-      if (entrances[f].cell == other && entrances[f].square == there) entrances[e].across = f;
+    for (int f = low; f < numEntrances && entrances[f].cell == other; f++) {
+      if (entrances[f].side == (here.side + 2) % 4 && entrances[f].from == here.from) here.across = f;
     }
   }
   clearShots(-1);
-  for (Pile& pile : piles) pile.active = false;
-  for (Player& p : players) {             // everything is back on the map, for everyone
-    p.keys = 0;
-    p.up = Upgrades();
+}
+
+// Where players spawn in the level just loaded: at its 'U', if it has one. Otherwise at the
+// gate they came in by (arrival), until someone finds the room with the 'u' (see
+// updateRooms); or, when the game starts (no arrival), at the 'u'.
+void findStarts(Spot arrival) {
+  homeCell = -1;
+  if (findTile(T_SPAWN_ALL, spawnCell, spawnX, spawnY)) return;
+  findTile(T_PLAYER, homeCell, homeX, homeY);
+  int gateRoom = arrival.x >= 0 ? findRoom(*level, arrival.cellX, arrival.cellY) : -1;
+  if (gateRoom >= 0) {
+    spawnCell = gateRoom;
+    spawnX = arrival.x;
+    spawnY = arrival.y;
+    return;
   }
-  worldReset = true;
+  if (homeCell >= 0) {
+    spawnCell = homeCell;
+    spawnX = homeX;
+    spawnY = homeY;
+    homeCell = -1;
+    return;
+  }
+  spawnCell = 0;                          // no start at all: the middle of the first room
+  spawnX = WIDTH / 2;
+  spawnY = HEIGHT / 2;
+}
+
+// Where this character first is in the level's map, as it was built. False (and nothing
+// changed) if it isn't there.
+bool findTile(char t, int& cell, int& x, int& y) {
+  for (int c = 0; c < numRooms; c++) {
+    const char* at = strchr(level->rooms[c].map, t);
+    if (!at) continue;
+    int i = at - level->rooms[c].map;
+    cell = c;
+    x = i % WIDTH;
+    y = i / WIDTH;
+    return true;
+  }
+  return false;
 }
 
 // Clears everything a player had, and takes them out of the world. The '9's and '8's
@@ -643,7 +784,7 @@ void resetPlayer(Player& p) {
   p.hp = p.maxHp = START_HP;
   p.keys = 0;
   Upgrades fresh = {};
-  memcpy(fresh.taken, p.up.taken, sizeof(fresh.taken));
+  fresh.taken = p.up.taken;
   p.up = fresh;
   p.shielded = p.bArmed = p.ghost = p.swinging = false;
   p.hurtAt = millis() - HURT_MS;
@@ -651,12 +792,12 @@ void resetPlayer(Player& p) {
   stopRunning(p);
 }
 
-// Puts a player in the first room, on the free square closest to the 'u'
+// Puts a player on the free square closest to where players spawn (see findStarts)
 void spawnPlayer(Player& p) {
-  int i = nearestFreeSquare(startCell, startX, startY);   // (not on a pile: it would pick it up)
-  p.cell = startCell;
-  p.x = i >= 0 ? i % WIDTH : startX;      // (a room with no free square at all: on the u itself)
-  p.y = i >= 0 ? i / WIDTH : startY;
+  int i = nearestFreeSquare(spawnCell, spawnX, spawnY);   // (not on a pile: it would pick it up)
+  p.cell = spawnCell;
+  p.x = i >= 0 ? i % WIDTH : spawnX;      // (a room with no free square at all: on the spawn itself)
+  p.y = i >= 0 ? i / WIDTH : spawnY;
   p.spawned = true;
   p.hasPrev = false;
 #ifdef GAMBESON_TEST
@@ -667,19 +808,27 @@ void spawnPlayer(Player& p) {
 
 // A room runs while someone is in it. Entering an empty room gives you one
 // fire cycle before its enemies act. When the last player leaves, its shots
-// vanish and its moving walls go back to where they started.
+// vanish, its moving walls go back to where they started, and its switches go off.
+// And the first player into the room with the 'u' makes it where everyone spawns.
 void updateRooms() {
-  bool someone[NUM_CELLS] = {};
+  bool someone[LARGEST.rooms] = {};
   for (Player& p : players) {
-    if (inWorld(p)) someone[p.cell] = true;
+    if (!inWorld(p)) continue;
+    someone[p.cell] = true;
+    if (p.cell == homeCell) {
+      spawnCell = homeCell;
+      spawnX = homeX;
+      spawnY = homeY;
+      homeCell = -1;
+    }
   }
   for (int k = 0; k < numHunters; k++) {  // an awake 'b' keeps its room going
     if (hunters[k].alive && hunters[k].awake) someone[hunters[k].cell] = true;
   }
-  for (int c = 0; c < NUM_CELLS; c++) {
+  for (int c = 0; c < numRooms; c++) {
     if (someone[c] && !roomAwake[c]) {   // waking up: borrow a free set of enemy timers
       bool used[MAX_AWAKE] = {};
-      for (int other = 0; other < NUM_CELLS; other++) {
+      for (int other = 0; other < numRooms; other++) {
         if (roomSlot[other] >= 0) used[roomSlot[other]] = true;
       }
       for (int slot = 0; slot < MAX_AWAKE; slot++) {
@@ -701,14 +850,18 @@ void updateRooms() {
         m.x = m.startX;  m.y = m.startY;
         m.dx = m.startDx; m.dy = m.startDy;
       }
+      updateSwitches(c, true);
     }
     roomAwake[c] = someone[c];
   }
 }
 
-// The world resets once nobody is left in it
+// Once nobody is left in the world: if anyone's still in the game (dead, or not started),
+// the level starts over; if everyone has left, the whole game does
 void resetIfEmpty() {
-  if (!anyoneInWorld()) resetWorld();
+  if (anyoneInWorld()) return;
+  if (playersInGame() > 0) restartLevel();
+  else resetWorld();
 }
 
 bool anyoneInWorld() {
@@ -719,18 +872,99 @@ bool anyoneInWorld() {
 }
 
 // =====================================================================
+// Gates ('1' to '6'). Walking into one asks everyone whether to go through it: they
+// each see who's going (see drawScores), and any button changes their mind. Whoever
+// walked into it starts out going. If nobody is, everyone plays on where they were;
+// if everyone is, they all go (see travel). While they decide, the world waits.
+// =====================================================================
+void enterGate(Player& p, int cell, int x, int y) {
+  int to = level->gates[tileAt(cell, x, y) - '1'];
+  const GateExit* exit = nullptr;         // where this square of the gate leads
+  for (int e = 0; e < level->numExits && !exit; e++) {
+    const GateExit& at = level->exits[e];
+    if (at.cellX == level->rooms[cell].x && at.cellY == level->rooms[cell].y && at.x == x && at.y == y) exit = &at;
+  }
+  if (to < 0 || !exit) return;            // it leads nowhere: it's just a wall
+  vote = {true, to, {exit->toCellX, exit->toCellY, exit->toX, exit->toY}, false};
+  for (Player& other : players) {
+    if (asked(other)) askAboutGate(other, &other == &p);
+  }
+  countVotes();
+}
+
+// Everyone playing is asked, and everyone on the death screen. Anyone still on the title
+// screen is asked once they leave it (see pressOnScreen).
+bool asked(const Player& p) { return inWorld(p) || (p.inUse && p.screen.mode == SCR_DEAD); }
+
+// Puts a player on the gate screen: going, or not (yet)
+void askAboutGate(Player& p, bool going) {
+  Screen& s = p.screen;
+  if (s.mode == SCR_HEALTH || (s.mode == SCR_TEXT && s.thenHealth)) p.hp = p.maxHp;   // IMMACULACY's screen was healing them
+  p.voting = true;
+  p.going = going;
+  p.screenBefore = s.mode;
+  pauseInput(p);
+  p.swinging = false;
+  s.mode = SCR_GATE;
+  PLAY(p, SND_GATE);
+}
+
+void changeMind(Player& p) {
+  p.going = !p.going;
+  PLAY(p, SND_TICK);
+  countVotes();
+}
+
+// Nobody going: everyone plays on. Everyone going: they go, at the start of the next frame.
+void countVotes() {
+  int voters = 0, going = 0;
+  for (const Player& p : players) {
+    if (!p.inUse || !p.voting) continue;
+    voters++;
+    going += p.going;
+  }
+  if (going == 0) endVote();
+  else if (going == voters) vote.travel = true;
+}
+
+// Everyone goes back to what they were doing before they were asked
+void endVote() {
+  vote = GateVote();
+  for (Player& p : players) {
+    if (!p.inUse || !p.voting) continue;
+    p.voting = false;
+    if (p.spawned) {
+      p.screen.mode = SCR_PLAY;
+    } else {                              // the death screen, or the title screen
+      showText(p, "MOVE", false);
+      if (p.screenBefore == SCR_DEAD) p.screen.mode = SCR_DEAD;
+    }
+  }
+}
+
+// Everyone through the gate, to the square of it that it leads to (or to its level's 'U'), each
+// on the free square nearest it, with their keys and whatever they're carrying. Piles stay
+// in the old level, for when they're back. Anyone who was dead comes back on the way (with
+// nothing: what they had is in their pile).
+void travel() {
+  enterLevel(vote.toLevel, vote.to);
+  for (Player& p : players) {
+    if (!p.inUse || !(p.voting || p.spawned)) continue;
+    if (p.ghost) ghostGone(p);
+    p.voting = false;
+    p.screen.mode = SCR_PLAY;
+    spawnPlayer(p);
+    PLAY(p, SND_TELEPORT);
+  }
+  vote = GateVote();
+}
+
+// =====================================================================
 // Squares
 // =====================================================================
 char& tileAt(int cell, int x, int y) { return tiles[cell][y * WIDTH + x]; }
 
 bool inBounds(int x, int y) { return x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT; }
-
-int findCell(int cx, int cy) {
-  for (int i = 0; i < NUM_CELLS; i++) {
-    if (LEVEL[i].x == cx && LEVEL[i].y == cy) return i;
-  }
-  return -1;
-}
 
 bool moverAt(int cell, int x, int y) {
   for (int i = 0; i < numMovers; i++) {
@@ -746,11 +980,15 @@ Player* playerAt(int cell, int x, int y) {
   return nullptr;
 }
 
+// The '9' or '8' on a square, by its number in the world (see PICKUPS in level.h), or -1
+int itemAt(int cell, int i) {
+  return pickupId[cell][i] ? firstPickup + pickupId[cell][i] - 1 : -1;
+}
+
 // What a player sees on a square: the tile, or on empty floor, a '9' or '8' they haven't taken
 char seenAt(const Player& viewer, int cell, int x, int y) {
-  int i = y * WIDTH + x;
-  int id = pickupId[cell][i];
-  if (tiles[cell][i] == T_EMPTY && id && !viewer.up.taken[id - 1]) return pickupKind[id - 1];
+  int i = y * WIDTH + x, item = itemAt(cell, i);
+  if (tiles[cell][i] == T_EMPTY && item >= 0 && !viewer.up.taken.has(item)) return PICKUPS.at[item].kind;
   return tiles[cell][i];
 }
 
@@ -773,13 +1011,35 @@ bool bareFloor(int cell, int x, int y) {
   return inBounds(x, y) && tileAt(cell, x, y) == T_EMPTY && !pileAt(cell, y * WIDTH + x) && walkable(cell, x, y);
 }
 
-// The bare floor nearest (x, y), in steps, that has no '9' or '8' on it either, or -1
-// if the room has none. Where players join, and where piles land.
+// Squares a player could ever walk across: nothing solid, and not fire (people, moving
+// walls and the like move, so they don't count)
+bool canWalkThrough(char t) { return !blocks(t) && t != T_FIRE; }
+
+// The bare floor nearest (x, y) that has no '9' or '8' on it either: where players join,
+// and where piles land. Nearest by walking, never through a wall or fire, so it's always
+// somewhere you can get to from (x, y). (x, y) itself can be solid, like a gate. If no free
+// square can be walked to, the nearest in a straight line; -1 if the room has none at all.
 int nearestFreeSquare(int cell, int x, int y) {
+  auto isFree = [&](int i) { return bareFloor(cell, i % WIDTH, i / WIDTH) && !pickupId[cell][i]; };
+  int start = y * WIDTH + x, queue[CELL_SIZE], head = 0, tail = 0;
+  bool seen[CELL_SIZE] = {};
+  queue[tail++] = start;
+  seen[start] = true;
+  while (head < tail) {                   // outward from (x, y), one step at a time
+    int i = queue[head++];
+    if (isFree(i)) return i;
+    if (i != start && !canWalkThrough(tiles[cell][i])) continue;
+    for (int d = 0; d < 4; d++) {
+      int nx = i % WIDTH + DIRS[d][0], ny = i / WIDTH + DIRS[d][1];
+      if (!inBounds(nx, ny) || seen[ny * WIDTH + nx]) continue;
+      seen[ny * WIDTH + nx] = true;
+      queue[tail++] = ny * WIDTH + nx;
+    }
+  }
   for (int dist = 0; dist < WIDTH + HEIGHT; dist++) {
     for (int i = 0; i < CELL_SIZE; i++) {
       int sx = i % WIDTH, sy = i / WIDTH;
-      if (abs(sx - x) + abs(sy - y) == dist && bareFloor(cell, sx, sy) && !pickupId[cell][i]) return i;
+      if (abs(sx - x) + abs(sy - y) == dist && isFree(i)) return i;
     }
   }
   return -1;
@@ -792,7 +1052,7 @@ bool nextSquare(int cell, int x, int y, int dx, int dy, int& toCell, int& toX, i
   toX = x + dx;
   toY = y + dy;
   if (inBounds(toX, toY)) return true;
-  toCell = findCell(LEVEL[cell].x + dx, LEVEL[cell].y + dy);
+  toCell = findRoom(*level, level->rooms[cell].x + dx, level->rooms[cell].y + dy);
   toX = (toX + WIDTH) % WIDTH;
   toY = (toY + HEIGHT) % HEIGHT;
   return toCell >= 0;
@@ -1042,6 +1302,10 @@ void movePlayer(Player& p, int dir) {
   int cell, x, y;
   if (!nextSquare(p.cell, p.x, p.y, dx, dy, cell, x, y)) return;   // the edge of the map
   char& t = tileAt(cell, x, y);
+  if (isGate(t)) {                        // walking into a gate: everyone's asked whether to go through it
+    enterGate(p, cell, x, y);
+    return;
+  }
   if (t == T_KEY_DOOR && p.keys > 0) {    // walking into a key door uses a key, and you go through
     p.keys--;
     t = T_EMPTY;
@@ -1097,17 +1361,10 @@ void stepOn(Player& p) {
     takePile(p, *pile, true);
     return;
   }
-  int id = pickupId[p.cell][i];
-  if (id && !p.up.taken[id - 1]) {
-    p.up.taken[id - 1] = p.up.holding[id - 1] = true;   // gone for this player only
+  int item = itemAt(p.cell, i);
+  if (item >= 0 && !p.up.taken.has(item)) {   // gone for this player only
     PLAY(p, SND_PICKUP);
-    if (pickupKind[id - 1] == T_POWERUP) {
-      p.up.nines++;
-      collectPowerup(p);
-    } else {
-      p.up.swords++;
-      showPicture(p, SWORD_ICON);
-    }
+    gainItem(p, item, true);
   }
 }
 
@@ -1136,7 +1393,7 @@ void creditKill(int by) {
 
 // You go to the death screen to respawn. If others play on, you leave a pile where
 // you died: your keys, for anyone, and your '9's and '8's, for you to pick up again.
-// If not, the whole world (you included) resets.
+// If not, the level starts over (see restartLevel).
 void killPlayer(Player& p) {
   p.lastScore = score(p);
   p.deaths++;
@@ -1149,15 +1406,18 @@ void killPlayer(Player& p) {
   resetIfEmpty();
 }
 
-// Leaves your keys in one pile, on the free square nearest you (where you are, unless
-// that's fire or the like). upgradesToo (when you die): the '9's and '8's you're carrying
-// go in it too, seen and picked up by you alone. Only for a player already out of the
-// world (dead or gone), so their own square counts as free.
+// Leaves your keys in one pile, on the free square nearest you that you could walk to
+// (where you are, if it's free). upgradesToo (when you die): the '9's and '8's you're
+// carrying go in it too, seen and picked up by you alone. Only for a player already out
+// of the world (dead or gone), so their own square counts as free.
 void dropBelongings(Player& p, bool upgradesToo) {
-  bool carrying = false;
-  for (bool held : p.up.holding) carrying = carrying || (upgradesToo && held);
+  bool carrying = upgradesToo && p.up.holding.any();
   if (p.keys <= 0 && !carrying) return;
-  int square = nearestFreeSquare(p.cell, p.x, p.y);
+  // Walked into fire (or onto anything else you can't stand on): from the square you came
+  // from, so it's never on the far side of what got you
+  bool fromBefore = p.hasPrev && !canWalkThrough(tileAt(p.cell, p.x, p.y));
+  int cell = fromBefore ? p.prevCell : p.cell;
+  int square = fromBefore ? nearestFreeSquare(cell, p.prevX, p.prevY) : nearestFreeSquare(cell, p.x, p.y);
   if (square < 0) return;                 // (a room with no free square at all)
   Pile* pile = &piles[0];                 // a free pile, or else the oldest one
   for (Pile& other : piles) {
@@ -1169,14 +1429,14 @@ void dropBelongings(Player& p, bool upgradesToo) {
   }
   *pile = Pile();
   pile->active = true;
-  pile->cell = p.cell;
+  pile->level = levelNumber;
+  pile->visit = visit;
+  pile->cell = cell;
   pile->square = square;
   pile->keys = p.keys;
   pile->owner = carrying ? p.id : -1;
   pile->made = millis();
-  for (int item = 0; item < NUM_PICKUPS && carrying; item++) {
-    if (p.up.holding[item]) pile->items[item / 8] |= 1 << (item % 8);
-  }
+  if (carrying) pile->items = p.up.holding;
   p.keys = 0;
 }
 
@@ -1185,15 +1445,16 @@ void dropBelongings(Player& p, bool upgradesToo) {
 void forgetPiles(const Player& p) {
   for (Pile& pile : piles) {
     if (!pile.active || pile.owner != p.id) continue;
-    memset(pile.items, 0, sizeof(pile.items));
+    pile.items = ItemSet();
     pile.owner = -1;
     pile.active = pile.keys > 0;
   }
 }
 
+// The pile on a square of the level being played, if there's one
 Pile* pileAt(int cell, int i) {
   for (Pile& pile : piles) {
-    if (pile.active && pile.cell == cell && pile.square == i) return &pile;
+    if (pile.active && pile.level == levelNumber && pile.cell == cell && pile.square == i) return &pile;
   }
   return nullptr;
 }
@@ -1202,22 +1463,14 @@ Pile* pileAt(int cell, int i) {
 // own '9's and '8's. Anyone else's '9's and '8's are invisible to them.
 Pile* pileSeen(const Player& viewer, int cell, int i) {
   Pile* pile = pileAt(cell, i);
-  if (pile && (pile->keys > 0 || (pile->owner == viewer.id && pileHasItems(*pile)))) return pile;
+  if (pile && (pile->keys > 0 || (pile->owner == viewer.id && pile->items.any()))) return pile;
   return nullptr;
 }
 
-bool pileHas(const Pile& pile, int item) { return pile.items[item / 8] & (1 << (item % 8)); }
-
-bool pileHasItems(const Pile& pile) {
-  for (uint8_t bits : pile.items) {
-    if (bits) return true;
-  }
-  return false;
-}
-
 // Picking up a pile gives you its keys (keysToo: not for your ghost), and if it's yours,
-// your '9's and '8's (their power-ups' names scroll by). Someone else's stay there, for them.
-void takePile(Player& p, Pile& pile, bool keysToo) {
+// your '9's and '8's (their power-ups' names scroll by, if announce). Someone else's stay
+// there, for them.
+void takePile(Player& p, Pile& pile, bool keysToo, bool announce) {
   if (keysToo) {
     p.keys += pile.keys;
     pile.keys = 0;
@@ -1225,24 +1478,18 @@ void takePile(Player& p, Pile& pile, bool keysToo) {
   bool mine = pile.owner == p.id;
   char names[128] = "";
   bool immaculacy = false, sword = false;
-  for (int item = 0; item < NUM_PICKUPS && mine; item++) {
-    if (!pileHas(pile, item)) continue;
-    p.up.taken[item] = p.up.holding[item] = true;
-    if (pickupKind[item] == T_SWORD) {
-      p.up.swords++;
-      sword = true;
-      continue;
-    }
-    p.up.nines++;
-    const PowerUpSpot* spot = powerUpAt(pickupCell[item], pickupSquare[item] % WIDTH, pickupSquare[item] / WIDTH);
-    if (!spot) continue;
-    givePowerUp(p, spot->power, false);
-    immaculacy = immaculacy || spot->power == POWER_IMMACULACY;
+  for (int item = 0; item < WORLD_PICKUPS && mine; item++) {
+    if (!pile.items.has(item)) continue;
+    int power = gainItem(p, item, false);
+    sword = sword || PICKUPS.at[item].kind == T_SWORD;
+    if (power < 0) continue;
+    immaculacy = immaculacy || power == POWER_IMMACULACY;
     if (names[0]) strncat(names, " ", sizeof(names) - strlen(names) - 1);
-    strncat(names, powerUpName(spot->power), sizeof(names) - strlen(names) - 1);
+    strncat(names, powerUpName((PowerUp)power), sizeof(names) - strlen(names) - 1);
   }
-  if (mine) memset(pile.items, 0, sizeof(pile.items));
-  pile.active = pile.keys > 0 || pileHasItems(pile);   // (what's left for someone else)
+  if (mine) pile.items = ItemSet();
+  pile.active = pile.keys > 0 || pile.items.any();   // (what's left for someone else)
+  if (!announce) return;
   PLAY(p, SND_PICKUP);
   if (names[0]) showText(p, names, immaculacy);
   else if (sword) showPicture(p, SWORD_ICON);
@@ -1315,7 +1562,7 @@ Shove shove(int cell, int x, int y, int dx, int dy, int by) {
   if (!isEnemy(t)) return t == T_EMPTY ? SHOVE_NOTHING : SHOVE_BLOCKED;
   if (silverNow(cell, t)) return SHOVE_BLOCKED;
   if (pushEnemy(cell, x, y, dx, dy)) return SHOVE_PUSHED;
-  damageEnemy(cell, x, y, SHIELD_DAMAGE, by);
+  damageTile(cell, x, y, SHIELD_DAMAGE, by);
   return SHOVE_PINNED;
 }
 
@@ -1366,7 +1613,7 @@ void endGhost(Player& p, bool teleport) {
   Player* there = playerAt(p.cell, p.ghostX, p.ghostY);
   if (!teleport || (there && there != &p)) return;
   if (tileAt(p.cell, p.ghostX, p.ghostY) == T_PINK) {
-    damageEnemy(p.cell, p.ghostX, p.ghostY, enemyHp[p.cell][p.ghostY * WIDTH + p.ghostX], p.id);   // all its health
+    damageTile(p.cell, p.ghostX, p.ghostY, tileHp[p.cell][p.ghostY * WIDTH + p.ghostX], p.id);   // all its health
   }
   p.shielded = false;                     // (it stays with your body's old square: held, B brings it back up on you)
   p.x = p.ghostX;
@@ -1462,8 +1709,8 @@ void updateSwing(Player& p) {
 
 // Reflects enemy shots (straight away from you, or on a corner straight back
 // the way they came; a slanted shot you're in the way of goes back along its
-// line), hurts enemies and other
-// players, breaks secret walls. A silver H only takes reflected shots.
+// line), hurts enemies and other players, breaks secret walls, and turns
+// switches on. A silver H only takes reflected shots.
 void swingHits(Player& p, int x, int y) {
   for (Shot& s : shots) {
     if (!s.active || s.kind != SHOT_ENEMY || s.cell != p.cell || s.x != x || s.y != y) continue;
@@ -1506,10 +1753,12 @@ void swingHits(Player& p, int x, int y) {
   if (hunter) {
     hurtHunter(*hunter, MELEE_DAMAGE, sign(x - p.x), sign(y - p.y), p.id);
   } else if (hasHealth(t) && !(t == T_GUARD && guardShielded(p.cell))) {
-    damageEnemy(p.cell, x, y, MELEE_DAMAGE, p.id);
+    damageTile(p.cell, x, y, MELEE_DAMAGE, p.id);
   } else if (t == T_SECRET) {
     t = T_EMPTY;
     PLAY_IN(p.cell, SND_SECRET);
+  } else if (isSwitch(t)) {
+    switchOn(p.cell, y * WIDTH + x);
   }
   Player* other = playerAt(p.cell, x, y);
   if (other && other != &p) hurtPlayer(*other, PLAYER_DAMAGE, p.id);
@@ -1518,15 +1767,24 @@ void swingHits(Player& p, int x, int y) {
 // =====================================================================
 // Enemies
 // =====================================================================
-// by: the player who did it (a kill is theirs), or NOBODY
-void damageEnemy(int cell, int x, int y, int damage, int by) {
+// Whatever's on a square with health (an enemy, or an 'o') loses some, and at none it's
+// gone. by: the player who did it (killing an enemy counts for them), or NOBODY.
+void damageTile(int cell, int x, int y, int damage, int by) {
   int i = y * WIDTH + x;
-  enemyHp[cell][i] -= damage;
-  if (enemyHp[cell][i] <= 0) {
-    tiles[cell][i] = T_EMPTY;
-    creditKill(by);
+  char& t = tiles[cell][i];
+  tileHp[cell][i] -= damage;
+  if (tileHp[cell][i] > 0) {
+    PLAY_IN(cell, SND_DMG);
+    return;
   }
-  PLAY_IN(cell, SND_DMG);
+  bool door = t == T_SHOT_DOOR;
+  t = T_EMPTY;
+  if (door) {
+    PLAY_IN(cell, SND_DOOR);
+  } else {
+    creditKill(by);
+    PLAY_IN(cell, SND_DMG);
+  }
 }
 
 // Every enemy acts on its own timer:
@@ -1543,6 +1801,7 @@ void damageEnemy(int cell, int x, int y, int damage, int by) {
 void updateEnemies(int cell) {
   updateGuards(cell);
   spreadPink(cell);
+  updateSwitches(cell, false);
   unsigned long now = millis();
   for (int i = 0; i < CELL_SIZE && !worldReset; i++) {
     char t = tiles[cell][i];
@@ -1605,7 +1864,7 @@ void spreadPink(int cell) {
       if (worldReset || (inWorld(*p) && p->cell == cell && p->x == x && p->y == y)) continue;   // still standing there
     }
     tiles[cell][i] = T_PINK;
-    enemyHp[cell][i] = ENEMY_HP;
+    tileHp[cell][i] = ENEMY_HP;
   }
 }
 
@@ -1621,6 +1880,60 @@ bool pinkCanSpreadTo(int cell, int i) {
     if (inBounds(nx, ny) && tileAt(cell, nx, ny) == T_PINK) return true;
   }
   return false;
+}
+
+// =====================================================================
+// Switches ('q' and 'Q'). A 'q' you hit or shoot is on for SWITCH_ON_MS (its timer, in
+// lastAct, is when it was hit: hitting it again starts it over). While every 'q' in a
+// room is on, its 'Q's are open. They close again as soon as one goes off, killing anyone
+// in them (see crushIn). Only a moving wall holds one open, until it's moved on.
+// =====================================================================
+void switchOn(int cell, int i) {
+  tiles[cell][i] = T_SWITCH_ON;
+  actTimer(cell, i) = millis();
+  PLAY_IN(cell, SND_SWITCH);
+  updateSwitches(cell, false);            // (so the doors open the moment the last one's hit)
+}
+
+// emptied: the room is going to sleep, so its switches all go off
+void updateSwitches(int cell, bool emptied) {
+  int off = 0, on = 0;
+  for (int i = 0; i < CELL_SIZE; i++) {
+    char& t = tiles[cell][i];
+    if (t == T_SWITCH_ON && (emptied || millis() - actTimer(cell, i) >= SWITCH_ON_MS)) t = T_SWITCH;
+    off += t == T_SWITCH;
+    on += t == T_SWITCH_ON;
+  }
+  bool open = on > 0 && off == 0, opened = false;
+  for (int i = 0; i < CELL_SIZE; i++) {
+    char& t = tiles[cell][i];
+    if (open && t == T_SWITCH_DOOR) {
+      t = T_SWITCH_OPEN;
+      opened = true;
+    } else if (!open && t == T_SWITCH_OPEN && !moverAt(cell, i % WIDTH, i / WIDTH)) {
+      t = T_SWITCH_DOOR;
+      crushIn(cell, i % WIDTH, i / WIDTH);
+      if (worldReset) return;             // (that was the last player: the level's started over)
+    }
+  }
+  if (opened) PLAY_IN(cell, SND_DOOR);
+}
+
+// A 'Q' closing on a square: anyone in it dies (a 'b' too), a ghost there is gone, and a
+// shield held out into it pulls back
+void crushIn(int cell, int x, int y) {
+  Hunter* h = hunterAt(cell, x, y);
+  if (h) {
+    h->alive = false;
+    PLAY_IN(cell, SND_DMG);
+  }
+  for (Player& p : players) {
+    if (!inWorld(p) || p.cell != cell) continue;
+    if (p.ghost && p.ghostX == x && p.ghostY == y) killGhost(p);
+    if (p.shielded && p.shieldX == x && p.shieldY == y) p.shieldShown = false;
+  }
+  Player* p = playerAt(cell, x, y);
+  if (p) killPlayer(*p);
 }
 
 // =====================================================================
@@ -1739,12 +2052,37 @@ void updateHunter(Hunter& h) {
   // if it can, otherwise somewhere safe for the moment)
   uint8_t danger[CELL_SIZE];
   predictMovers(h.cell, HUNTER_LOOKAHEAD, danger);
-  if (!safeFor(danger, here, pace)) {
+  // Nor does it stay in an open 'Q', which could close on it any moment, or diagonally next to
+  // a sword that reaches the corners (see cornerSword): it gets out at once, at dash speed, on
+  // along its way if it can (so it still goes through such doors, and on to your side), or
+  // else away: from you (furthest first), or out the side of a door, like from a moving wall
+  bool inDoor = tiles[h.cell][here] == T_SWITCH_OPEN;
+  const Player* corner = cornerSword(h.cell, h.x, h.y);
+  if ((inDoor || corner) && goalCell >= 0 && !(goalCell == h.cell && goal[here])) {
+    int stepCell, stepSquare;
+    uint8_t dangerThere[CELL_SIZE];
+    if (planStep(h, goalCell, goal, stepCell, stepSquare)) {
+      predictMovers(stepCell, HUNTER_LOOKAHEAD, dangerThere);
+      if (hunterSafe(h, dangerThere, stepCell, stepSquare % WIDTH, stepSquare / WIDTH, HUNTER_DASH_MS)
+          && hunterTryStep(h, stepCell, stepSquare, HUNTER_DASH_MS)) return;
+    }
+  }
+  if (!safeFor(danger, here, pace) || inDoor || corner) {
+    int order[4] = {0, 1, 2, 3};          // which ways to try first: away from that sword, if that's why
+    auto away = [&](int d) { return corner ? abs(h.x + DIRS[d][0] - corner->x) + abs(h.y + DIRS[d][1] - corner->y) : 0; };
+    for (int a = 1; a < 4; a++) {
+      for (int b = a; b > 0 && away(order[b]) > away(order[b - 1]); b--) {
+        int swap = order[b];
+        order[b] = order[b - 1];
+        order[b - 1] = swap;
+      }
+    }
     for (int pass = 0; pass < 2; pass++) {
-      for (int d = 0; d < 4; d++) {
+      for (int d : order) {
         int x = h.x + DIRS[d][0], y = h.y + DIRS[d][1], square = y * WIDTH + x;
         if (!inBounds(x, y) || hunterCost(h.cell, square) != 1) continue;
-        bool ok = pass == 0 ? !danger[square] && hunterSafe(h, danger, h.cell, x, y, HUNTER_DASH_MS)   // somewhere safe from everything...
+        bool ok = pass == 0 ? !danger[square] && tiles[h.cell][square] != T_SWITCH_OPEN   // somewhere safe from everything...
+                                && hunterSafe(h, danger, h.cell, x, y, HUNTER_DASH_MS)
                             : safeFor(danger, square, HUNTER_DASH_MS);    // ...or just not crushed: being hit beats that
         if (ok && hunterTryStep(h, h.cell, square, HUNTER_DASH_MS)) return;
       }
@@ -1764,8 +2102,10 @@ void updateHunter(Hunter& h) {
     predictMovers(stepCell, HUNTER_LOOKAHEAD, dangerThere);
     there = dangerThere;
   }
-  // Stepping in next to you to attack: that square has to stay safe through its sweep too
-  unsigned long interval = (danger[here] || there[stepSquare]) ? HUNTER_DASH_MS : pace;
+  // Stepping in next to you to attack: that square has to stay safe through its sweep too.
+  // (Into an open 'Q': a dash, see hunterSafe.)
+  bool dash = danger[here] || there[stepSquare] || tiles[stepCell][stepSquare] == T_SWITCH_OPEN;
+  unsigned long interval = dash ? HUNTER_DASH_MS : pace;
   bool attacking = pace == HUNTER_CHARGE_MS && stepCell == goalCell && goal[stepSquare];
   if (!hunterSafe(h, there, stepCell, stepSquare % WIDTH, stepSquare / WIDTH, attacking ? interval + SWEEP_MS : interval)) {
     h.nextStep = now + HUNTER_DASH_MS;    // wait a moment and look again
@@ -1829,10 +2169,10 @@ void besideTarget(const Player& p, bool goal[CELL_SIZE]) {
 Player* hunterTarget(const Hunter& h) {
   Player* best = nullptr;
   int bestDistance = 0;
-  int hx = LEVEL[h.cell].x * WIDTH + h.x, hy = LEVEL[h.cell].y * HEIGHT + h.y;
+  int hx = level->rooms[h.cell].x * WIDTH + h.x, hy = level->rooms[h.cell].y * HEIGHT + h.y;
   for (Player& p : players) {
     if (!canBeHit(p)) continue;
-    int d = abs(LEVEL[p.cell].x * WIDTH + p.x - hx) + abs(LEVEL[p.cell].y * HEIGHT + p.y - hy);
+    int d = abs(level->rooms[p.cell].x * WIDTH + p.x - hx) + abs(level->rooms[p.cell].y * HEIGHT + p.y - hy);
     if (!best || d < bestDistance) {
       best = &p;
       bestDistance = d;
@@ -1855,11 +2195,25 @@ bool trySweep(Hunter& h, int firstDir) {
 // predictMovers): no moving wall will reach it, none of your shots will (unless it's
 // rushing you: then it takes them, see hurtHunter), and if it's a square it would move
 // onto, no sword swing that's under way will. (A swing already heading for the square
-// it's on reaches it whatever it does there: that's your one hit.)
+// it's on reaches it whatever it does there: that's your one hit.) An open 'Q' is only
+// ever safe for a dash through it: it could close any moment. And never diagonally next
+// to someone whose sword reaches the corners (see cornerSword).
 bool hunterSafe(const Hunter& h, const uint8_t danger[CELL_SIZE], int cell, int x, int y, unsigned long ms) {
   bool here = cell == h.cell && x == h.x && y == h.y;
   return safeFor(danger, y * WIDTH + x, ms) && (here || !swordComing(cell, x, y))
-         && (h.rushing || !shotComing(cell, x, y, ms / FRAME_MS + 1));
+         && (h.rushing || !shotComing(cell, x, y, ms / FRAME_MS + 1))
+         && (ms <= HUNTER_DASH_MS || tiles[cell][y * WIDTH + x] != T_SWITCH_OPEN)
+         && !cornerSword(cell, x, y);
+}
+
+// Someone diagonally next to (x, y) whose sword reaches the corners (with two '8's, see
+// SWING_STEPS), or null. There, they can hit a 'b', but its sweep (the four squares beside
+// it) can't reach them: so it never goes there, and if it finds itself there, it leaves.
+const Player* cornerSword(int cell, int x, int y) {
+  for (const Player& p : players) {
+    if (canBeHit(p) && p.cell == cell && p.up.swords >= 2 && abs(p.x - x) == 1 && abs(p.y - y) == 1) return &p;
+  }
+  return nullptr;
 }
 
 // Will a sword swing that's under way still land on this square? (A swing lands one square
@@ -1905,7 +2259,7 @@ void sweepOn(Hunter& h) {
     else if (p) hurtPlayer(*p, PLAYER_DAMAGE, NOBODY);
     if (isEnemy(t)) {
       t = T_EMPTY;
-      enemyHp[h.cell][y * WIDTH + x] = 0;
+      tileHp[h.cell][y * WIDTH + x] = 0;
       PLAY_IN(h.cell, SND_DMG);
     }
   }
@@ -2041,16 +2395,16 @@ bool hunterCanEnter(int cell, int x, int y) {
 int hunterCost(int cell, int i) {
   if (shieldAt(cell, i % WIDTH, i / WIDTH)) return 0;   // shields are solid to it, like they are to a chaser
   char t = tiles[cell][i];
-  if (t == T_EMPTY || t == T_KEY || isButton(t)) return 1;
+  if (t == T_EMPTY || t == T_KEY || isButton(t) || t == T_SWITCH_OPEN) return 1;
   if (isEnemy(t)) return 1 + HUNTER_KILL_COST;
   return 0;
 }
 
-// The cheapest way from square 'from' to every square in a room (into roomCost
-// and roomFrom). Moving walls and people don't count: they move. Steps cost 1
-// to 1 + HUNTER_KILL_COST, so a few buckets of squares by cost (Dial's
-// algorithm) find it quickly.
-void searchRoom(int cell, int from) {
+// The cheapest way from square 'from' (or, coming in through an entrance, from any of
+// its squares it could have crossed onto) to every square in a room, into roomCost and
+// roomFrom. Moving walls and people don't count: they move. Steps cost 1 to
+// 1 + HUNTER_KILL_COST, so a few buckets of squares by cost (Dial's algorithm) find it quickly.
+void searchRoom(int cell, int from, const Entrance* through) {
   const int BUCKETS = 2 + HUNTER_KILL_COST;
   uint8_t bucket[BUCKETS][CELL_SIZE * 4];
   int count[BUCKETS] = {};
@@ -2058,8 +2412,12 @@ void searchRoom(int cell, int from) {
     roomCost[i] = NO_ROUTE;
     roomFrom[i] = -1;
   }
-  roomCost[from] = 0;
-  bucket[0][count[0]++] = from;
+  for (int k = through ? through->from : 0; k <= (through ? through->to : 0); k++) {
+    int start = through ? edgeSquare(through->side, k) : from;
+    if (through && !canCross(*through, k)) continue;
+    roomCost[start] = 0;
+    bucket[0][count[0]++] = start;
+  }
   for (int cost = 0, empty = 0; empty < BUCKETS; cost++) {
     int b = cost % BUCKETS;
     if (count[b] == 0) {
@@ -2074,7 +2432,7 @@ void searchRoom(int cell, int from) {
         int x = square % WIDTH + DIRS[d][0], y = square / WIDTH + DIRS[d][1];
         if (!inBounds(x, y)) continue;
         int next = y * WIDTH + x, step = hunterCost(cell, next);
-        if (!step || cost + step >= roomCost[next]) continue;
+        if (!step || cost + step >= roomCost[next] || cornerSword(cell, x, y)) continue;   // (routes go round those)
         roomCost[next] = cost + step;
         roomFrom[next] = square;
         int nb = (cost + step) % BUCKETS;
@@ -2093,28 +2451,61 @@ void searchRoom(int cell, int from) {
 // only looks at its own room, as it is right now, toward its route's way out.
 bool planStep(Hunter& h, int goalCell, const bool goal[CELL_SIZE], int& stepCell, int& stepSquare) {
   bool othersAwake = false;               // a room on its route can only change if something's awake there
-  for (int c = 0; c < NUM_CELLS && !othersAwake; c++) othersAwake = roomAwake[c] && c != h.cell && c != goalCell;
+  for (int c = 0; c < numRooms && !othersAwake; c++) othersAwake = roomAwake[c] && c != h.cell && c != goalCell;
   bool stale = h.routeExit == -2 || h.routeCell != h.cell || h.routeGoalCell != goalCell
                || (othersAwake && millis() - h.routeAt >= HUNTER_ROUTE_MS);
   if (!stale && followRoute(h, goal, stepCell, stepSquare)) return true;
   return findRoute(h, goalCell, goal) && followRoute(h, goal, stepCell, stepSquare);
 }
 
+// Which square along an entrance this is (its k along the edge), or -1 if it isn't one of them
+int alongEntrance(const Entrance& e, int square) {
+  for (int k = e.from; k <= e.to; k++) {
+    if (edgeSquare(e.side, k) == square) return k;
+  }
+  return -1;
+}
+
+// The square across from an entrance's k-th one, in the next room
+int crossAt(const Entrance& e, int k) { return edgeSquare(entrances[e.across].side, k); }
+
+// Can a 'b' cross there right now: open ground on both sides?
+bool canCross(const Entrance& e, int k) {
+  return hunterCost(e.cell, edgeSquare(e.side, k)) && hunterCost(entrances[e.across].cell, crossAt(e, k));
+}
+
+// The cheapest of an entrance's squares it could cross from, by roomCost (just searched):
+// what it costs (NO_ROUTE if none), and which square (into 'square')
+uint16_t reachCost(const Entrance& e, int& square) {
+  uint16_t best = NO_ROUTE;
+  for (int k = e.from; k <= e.to; k++) {
+    int s = edgeSquare(e.side, k);
+    if (canCross(e, k) && roomCost[s] < best) {
+      best = roomCost[s];
+      square = s;
+    }
+  }
+  return best;
+}
+
 // The step toward its route's way out of this room (or toward the goal, if
-// it's in this room), from a search of the room as it is right now
+// it's in this room), from a search of the room as it is right now. It crosses
+// wherever along the way out it can.
 bool followRoute(const Hunter& h, const bool goal[CELL_SIZE], int& stepCell, int& stepSquare) {
   int start = h.y * WIDTH + h.x;
-  if (h.routeExit >= 0 && entrances[h.routeExit].square == start) {   // standing on the way out: cross
-    const Entrance& across = entrances[entrances[h.routeExit].across];
-    if (!hunterCost(across.cell, across.square)) return false;
-    stepCell = across.cell;
-    stepSquare = across.square;
-    return true;
+  if (h.routeExit >= 0) {
+    const Entrance& out = entrances[h.routeExit];
+    int k = alongEntrance(out, start);
+    if (k >= 0 && canCross(out, k)) {     // standing on the way out: cross
+      stepCell = entrances[out.across].cell;
+      stepSquare = crossAt(out, k);
+      return true;
+    }
   }
   searchRoom(h.cell, start);
   int target = -1;
   if (h.routeExit >= 0) {
-    target = entrances[h.routeExit].square;
+    reachCost(entrances[h.routeExit], target);
   } else {
     for (int g = 0; g < CELL_SIZE; g++) {   // the nearest goal square
       if (goal[g] && roomCost[g] != NO_ROUTE && (target < 0 || roomCost[g] < roomCost[target])) target = g;
@@ -2139,7 +2530,7 @@ bool findRoute(Hunter& h, int goalCell, const bool goal[CELL_SIZE]) {
   h.routeCell = h.cell;
   h.routeGoalCell = goalCell;
   h.routeAt = millis();
-  const int GOAL = NUM_ENTRANCES;
+  const int GOAL = numEntrances;
   for (int e = 0; e <= GOAL; e++) {
     routeCost[e] = NO_ROUTE;
     routeFrom[e] = -1;
@@ -2149,11 +2540,12 @@ bool findRoute(Hunter& h, int goalCell, const bool goal[CELL_SIZE]) {
   for (int g = 0; g < CELL_SIZE; g++) {
     if (goal[g]) goals[numGoals++] = g;
   }
-  auto worldX = [](int cell, int square) { return LEVEL[cell].x * WIDTH + square % WIDTH; };
-  auto worldY = [](int cell, int square) { return LEVEL[cell].y * HEIGHT + square / WIDTH; };
+  auto worldX = [](int cell, int square) { return level->rooms[cell].x * WIDTH + square % WIDTH; };
+  auto worldY = [](int cell, int square) { return level->rooms[cell].y * HEIGHT + square / WIDTH; };
   auto score = [&](int node) -> uint32_t {   // cost so far, plus straight-line steps to the nearest goal
     if (node == GOAL) return routeCost[node];
-    int cell = entrances[node].cell, square = entrances[node].square, best = NO_ROUTE;
+    const Entrance& e = entrances[node];
+    int cell = e.cell, square = edgeSquare(e.side, (e.from + e.to) / 2), best = NO_ROUTE;   // (its middle)
     for (int k = 0; k < numGoals; k++) {
       int d = abs(worldX(cell, square) - worldX(goalCell, goals[k])) + abs(worldY(cell, square) - worldY(goalCell, goals[k]));
       if (d < best) best = d;
@@ -2197,8 +2589,10 @@ bool findRoute(Hunter& h, int goalCell, const bool goal[CELL_SIZE]) {
   };
   int start = h.y * WIDTH + h.x;
   searchRoom(h.cell, start);
-  for (int e = 0; e < NUM_ENTRANCES; e++) {
-    if (entrances[e].cell == h.cell && roomCost[entrances[e].square] != NO_ROUTE) relax(e, roomCost[entrances[e].square], -1);
+  for (int e = 0; e < numEntrances; e++) {
+    int square;
+    uint16_t cost = entrances[e].cell == h.cell ? reachCost(entrances[e], square) : NO_ROUTE;
+    if (cost != NO_ROUTE) relax(e, cost, -1);
   }
   if (goalCell == h.cell) reachGoal(0, -1);
   for (;;) {
@@ -2216,14 +2610,17 @@ bool findRoute(Hunter& h, int goalCell, const bool goal[CELL_SIZE]) {
     routeSlot[best] = -2;
     if (best == GOAL) break;
     const Entrance& e = entrances[best];
-    const Entrance& across = entrances[e.across];
-    int crossing = hunterCost(across.cell, across.square);
-    if (crossing && hunterCost(e.cell, e.square)) relax(e.across, (uint32_t)routeCost[best] + crossing, best);
-    searchRoom(e.cell, e.square);
-    for (int f = 0; f < NUM_ENTRANCES; f++) {
-      if (f != best && entrances[f].cell == e.cell && roomCost[entrances[f].square] != NO_ROUTE) {
-        relax(f, (uint32_t)routeCost[best] + roomCost[entrances[f].square], best);
-      }
+    int crossing = 0;                     // across: the cheapest square it can cross onto
+    for (int k = e.from; k <= e.to; k++) {
+      int cost = canCross(e, k) ? hunterCost(entrances[e.across].cell, crossAt(e, k)) : 0;
+      if (cost && (!crossing || cost < crossing)) crossing = cost;
+    }
+    if (crossing) relax(e.across, (uint32_t)routeCost[best] + crossing, best);
+    searchRoom(e.cell, -1, &e);           // on from this entrance, to the room's others
+    for (int f = 0; f < numEntrances; f++) {
+      int square;
+      uint16_t cost = (f != best && entrances[f].cell == e.cell) ? reachCost(entrances[f], square) : NO_ROUTE;
+      if (cost != NO_ROUTE) relax(f, (uint32_t)routeCost[best] + cost, best);
     }
     if (e.cell == goalCell) reachGoal(routeCost[best], best);
   }
@@ -2254,7 +2651,7 @@ int moverTicksWithin(unsigned long ms) {
 void predictMovers(int cell, int ticks, uint8_t danger[CELL_SIZE]) {
   memset(danger, 0, CELL_SIZE);
   struct Ghost { int x, y, dx, dy; bool phases; };   // a copy of each wall, to move ahead
-  Ghost walls[NUM_MOVERS < CELL_SIZE ? (NUM_MOVERS > 0 ? NUM_MOVERS : 1) : CELL_SIZE];   // at most a room's worth
+  Ghost walls[LARGEST.movers < CELL_SIZE ? (LARGEST.movers > 0 ? LARGEST.movers : 1) : CELL_SIZE];   // at most a room's worth
   int n = 0;
   for (int i = 0; i < numMovers; i++) {
     const Mover& m = movers[i];
@@ -2456,7 +2853,7 @@ bool chase(int cell, int i, bool ignoresGhosting) {
 
 void moveEnemy(int cell, int from, int to) {
   tiles[cell][to] = tiles[cell][from];
-  enemyHp[cell][to] = enemyHp[cell][from];
+  tileHp[cell][to] = tileHp[cell][from];
   actTimer(cell, to) = actTimer(cell, from);
   setGuardShot(cell, to, guardHasShot(cell, from));
   tiles[cell][from] = T_EMPTY;
@@ -2658,14 +3055,16 @@ void moveShots() {
   }
 }
 
-// Players' shots damage enemies. A silver enemy's own shot, reflected back,
-// destroys it. An H with its shield up is hurt only by reflected shots.
+// Players' shots damage enemies and 'o', and turn switches on. A silver enemy's own
+// shot, reflected back, destroys it. An H with its shield up is hurt only by reflected shots.
 void shotHitsTile(Shot& s, char& t) {
   if (s.kind == SHOT_ENEMY) return;
   if (t == T_GUARD && guardShielded(s.cell)) {
-    if (s.kind == SHOT_REFLECTED) damageEnemy(s.cell, s.x, s.y, SHOT_DAMAGE, s.byPlayer);
-  } else if (hasHealth(t)) {
-    damageEnemy(s.cell, s.x, s.y, SHOT_DAMAGE, s.byPlayer);
+    if (s.kind == SHOT_REFLECTED) damageTile(s.cell, s.x, s.y, SHOT_DAMAGE, s.byPlayer);
+  } else if (hasHealth(t) || t == T_SHOT_DOOR) {
+    damageTile(s.cell, s.x, s.y, SHOT_DAMAGE, s.byPlayer);
+  } else if (isSwitch(t)) {
+    switchOn(s.cell, s.y * WIDTH + s.x);
   } else if (t == T_SILVER && s.kind == SHOT_REFLECTED && s.fromTile == s.y * WIDTH + s.x) {
     t = T_EMPTY;
     PLAY_IN(s.cell, SND_SILVER_DIE);
@@ -2752,6 +3151,10 @@ void setText(Screen& s, const char* text, bool thenHealth) {
 void pressOnScreen(Player& p, int button) {
   p.in.swallowRelease[button] = true;
   Screen& s = p.screen;
+  if (s.mode == SCR_GATE) {               // deciding about a gate: any button changes your mind
+    changeMind(p);
+    return;
+  }
   if (s.mode == SCR_TEXT && s.thenHealth) {   // on to the health counter
     s.mode = SCR_HEALTH;
     s.shownHp = p.hp;
@@ -2759,6 +3162,10 @@ void pressOnScreen(Player& p, int button) {
     return;
   }
   if (s.mode == SCR_HEALTH && s.shownHp < p.maxHp) return;   // still counting up
+  if (!p.spawned && vote.open) {          // leaving the title screen while everyone decides about a gate: you're asked too
+    askAboutGate(p, false);
+    return;
+  }
   s.mode = SCR_PLAY;
   if (!p.spawned) spawnPlayer(p);           // leaving the title or death screen
 }
@@ -2886,9 +3293,9 @@ uint32_t pileColor(const Pile& pile, const Player& viewer) {
   uint32_t colors[3];
   int n = 0;
   bool nine = false, eight = false;
-  for (int item = 0; item < NUM_PICKUPS && pile.owner == viewer.id; item++) {
-    if (!pileHas(pile, item)) continue;
-    if (pickupKind[item] == T_POWERUP) nine = true;
+  for (int item = 0; item < WORLD_PICKUPS && pile.owner == viewer.id; item++) {
+    if (!pile.items.has(item)) continue;
+    if (PICKUPS.at[item].kind == T_POWERUP) nine = true;
     else eight = true;
   }
   if (pile.keys > 0) colors[n++] = COLOR_KEY;
@@ -2996,8 +3403,14 @@ void drawScreen(const Player* viewer, const Screen& s, uint32_t out[CELL_SIZE]) 
   for (int i = 0; i < CELL_SIZE; i++) out[i] = 0;
   uint32_t color = viewer ? PLAYER_COLORS[viewer->id] : PLAYER_COLORS[0];
 
-  if (s.mode == SCR_DEAD && viewer && playersInGame() > 1) {
-    drawScores(*viewer, out);
+  if (s.mode == SCR_GATE && viewer) {      // a frame in the gate's color, around who's going
+    for (int i = 0; i < CELL_SIZE; i++) {
+      int x = i % WIDTH, y = i / WIDTH;
+      if (x == 0 || y == 0 || x == WIDTH - 1 || y == HEIGHT - 1) out[i] = COLOR_GATE;
+    }
+    drawScores(*viewer, out, true);
+  } else if (s.mode == SCR_DEAD && viewer && playersInGame() > 1) {
+    drawScores(*viewer, out, false);
   } else if (s.mode == SCR_HEALTH) {
     drawGlyph(out, '0' + s.shownHp, color);
   } else if (s.mode == SCR_PICTURE) {
@@ -3016,19 +3429,24 @@ void drawScreen(const Player* viewer, const Screen& s, uint32_t out[CELL_SIZE]) 
   }
 }
 
-static_assert(MAX_PLAYERS <= WIDTH && MAX_PLAYERS <= HEIGHT,
-              "The death screen's scoreboard has a dot for each player: no more players than the screen is wide and tall");
+static_assert(MAX_PLAYERS <= WIDTH - 2 && MAX_PLAYERS <= HEIGHT - 2, "The scoreboard has a dot for each player, inside "
+              "the gate screen's frame: no more players than fit across and down it");
 
-// The death screen when others are playing: one row per score ('9's and '8's
-// minus deaths, see score()), highest at the top, with tied players side by
-// side. Each player is a dot in their color. You're placed by your score just
-// before you died. Rows, and the dots in a row, have a gap between them when
-// they fit (up to 5), and close up when there are more.
-void drawScores(const Player& viewer, uint32_t out[CELL_SIZE]) {
+// The scoreboard: one row per score ('9's and '8's minus deaths, see score()), highest at
+// the top, with tied players side by side. Each player is a dot in their color. Rows, and
+// the dots in a row, have a gap between them when they fit (up to 5), and close up when
+// there are more.
+//   the death screen (when others are playing): everyone. You're placed by your score
+//     just before you died.
+//   gateBoard: only the players going through the gate (see Gates), inside the frame
+void drawScores(const Player& viewer, uint32_t out[CELL_SIZE], bool gateBoard) {
+  int inset = gateBoard ? 1 : 0, wide = WIDTH - 2 * inset, tall = HEIGHT - 2 * inset;
+  bool shown[MAX_PLAYERS];
   int scores[MAX_PLAYERS];
   for (int i = 0; i < MAX_PLAYERS; i++) {
     const Player& p = players[i];
-    scores[i] = (&p == &viewer) ? p.lastScore : score(p);
+    shown[i] = p.inUse && (!gateBoard || (p.voting && p.going));
+    scores[i] = (&p == &viewer && !gateBoard) ? p.lastScore : score(p);
   }
   int rowScores[MAX_PLAYERS], rows = 0;   // every score someone has, highest first
   bool placed[MAX_PLAYERS] = {};
@@ -3036,22 +3454,22 @@ void drawScores(const Player& viewer, uint32_t out[CELL_SIZE]) {
     int best = 0;
     bool any = false;                     // the highest score among players not placed yet
     for (int i = 0; i < MAX_PLAYERS; i++) {
-      if (players[i].inUse && !placed[i] && (!any || scores[i] > best)) {
+      if (shown[i] && !placed[i] && (!any || scores[i] > best)) {
         best = scores[i];
         any = true;
       }
     }
     if (!any) break;
-    for (int i = 0; i < MAX_PLAYERS; i++) placed[i] = placed[i] || (players[i].inUse && scores[i] == best);
+    for (int i = 0; i < MAX_PLAYERS; i++) placed[i] = placed[i] || (shown[i] && scores[i] == best);
     rowScores[rows++] = best;
   }
-  int rowStep = (2 * rows - 1 <= HEIGHT) ? 2 : 1;
+  int rowStep = (2 * rows - 1 <= tall) ? 2 : 1;
   for (int row = 0; row < rows; row++) {
     int count = 0;
-    for (int i = 0; i < MAX_PLAYERS; i++) count += players[i].inUse && scores[i] == rowScores[row];
-    int colStep = (2 * count - 1 <= WIDTH) ? 2 : 1, col = 0;
+    for (int i = 0; i < MAX_PLAYERS; i++) count += shown[i] && scores[i] == rowScores[row];
+    int colStep = (2 * count - 1 <= wide) ? 2 : 1, col = 0;
     for (int i = 0; i < MAX_PLAYERS; i++) {
-      if (players[i].inUse && scores[i] == rowScores[row]) out[(row * rowStep) * WIDTH + (col++) * colStep] = PLAYER_COLORS[i];
+      if (shown[i] && scores[i] == rowScores[row]) out[(inset + row * rowStep) * WIDTH + inset + (col++) * colStep] = PLAYER_COLORS[i];
     }
   }
 }

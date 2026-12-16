@@ -26,7 +26,7 @@ fire and emerald, which are brightened channel by channel).
 
 | Name | LED value | LED hex | On screen | What it's for |
 |---|---|---|---|---|
-| `PLAYER_COLORS[0]` | `(0, 200, 255)` | `#00c8ff` | `#00c8ff` | player 1, light blue (also where players start, `u`) |
+| `PLAYER_COLORS[0]` | `(0, 200, 255)` | `#00c8ff` | `#00c8ff` | player 1, light blue (also where players start, `u` and `U`) |
 | `PLAYER_COLORS[1]` | `(255, 140, 205)` | `#ff8ccd` | `#ff8ccd` | player 2, light pink |
 | `PLAYER_COLORS[2]` | `(255, 160, 60)` | `#ffa03c` | `#ffa03c` | player 3, light orange |
 | `PLAYER_COLORS[3]` | `(190, 120, 255)` | `#be78ff` | `#be78ff` | player 4, light purple |
@@ -40,7 +40,10 @@ fire and emerald, which are brightened channel by channel).
 | `COLOR_ANGLER` | `(104, 31, 206)` | `#681fce` | `#7b25f4` | `P`, solid purple |
 | `COLOR_SILVER` | `(160, 160, 160)` | `#a0a0a0` | `#e8e8e8` | `h`, and `H` with its shield up |
 | `COLOR_DOOR` | `(255, 180, 0)` | `#ffb400` | `#ffb400` | doors `I`-`M` (solid), and their buttons `i`-`m` (blinking) |
-| `COLOR_KEY` | `(255, 70, 0)` | `#ff4600` | `#ff4600` | keys `d` (blinking) and key doors `D` (solid) |
+| `COLOR_KEY` | `(255, 70, 0)` | `#ff4600` | `#ff4600` | keys `d` (blinking), key doors `D` and shot doors `o` (solid) |
+| `COLOR_GATE` | `(0, 255, 255)` | `#00ffff` | `#00ffff` | gates `1` to `6` (solid), and the frame while everyone decides on one |
+| `COLOR_SWITCH` | `(0, 255, 0)` | `#00ff00` | `#00ff00` | switches `q` (blinking) and switch doors `Q` (solid) |
+| `COLOR_SWITCH_ON` | `(0, 0, 255)` | `#0000ff` | `#0000ff` | a `q` that's on (solid, for `SWITCH_ON_MS`) |
 | `COLOR_POWERUP` | `(255, 0, 255)` | `#ff00ff` | `#ff00ff` | `9` (blinking) |
 | `COLOR_WHITE` | `(255, 255, 255)` | `#ffffff` | `#ffffff` | `8` (fast blinking), the sword's swing, the health number |
 
@@ -101,7 +104,9 @@ blue-green and keeps the two shades and the glint easy to tell apart.
   (`MELEE_FLASH_MS`).
 - **Piles** (what you drop): they blink through the colors of what's in them in turn: key
   orange, `9` magenta, `8` white.
-- **The scoreboard:** dots in each player's color.
+- **The scoreboard:** dots in each player's color. On a gate, only who's going, inside a cyan frame.
+- **Switches:** a `q` blinks green every `BLINK_MS`; hit, it's solid blue for `SWITCH_ON_MS`
+  (one whole blink cycle). An open `Q` is drawn as floor.
 - **The browser tab's icon:** an emerald "G" (in Consolas Bold), with the glint sweeping
   through it on the glint's own timing. Its colors and timings come from the device in the
   setup message.
@@ -197,3 +202,8 @@ In the order it happened:
 15. **A sixth player, light lime `(200, 255, 80)`,** for a group of six testers. Yellow-green, so
     it stays clear of the walls' blue-green (54 degrees of hue apart), `b`'s gold, and `p`'s
     green glints.
+16. **Gates, `o`, `q` and `Q` were added:** gates in solid cyan `(0, 255, 255)`; `o` in the key
+    doors' exact orange; `q` blinking and `Q` solid in pure green `(0, 255, 0)`, with `q` blue
+    `(0, 0, 255)` while it's on. The gate screen first had a dim cyan background, `(0, 40, 40)`,
+    but the browser brightened it to `#00b0b0`, too close to player 1's dots, so it became a cyan
+    frame around them instead.

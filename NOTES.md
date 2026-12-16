@@ -10,6 +10,7 @@ Upload a zip of the whole project folder (with this file in it), and ask Claude 
 
 1. Read `NOTES.md` and `tests/README.md`.
 2. Run `python3 tests/run_all.py` before changing anything, so you both know it starts from "everything passes".
+   Also `python3 tests/world/run.py` (levels, gates, switches; not part of run_all.py yet).
 
 Memory isn't turned on for this account, so nothing carries over between chats except what's in the zip.
 
@@ -113,6 +114,56 @@ Nothing has been built yet: everything so far has run in the simulator.
   popup at the top right can show each step and a progress bar. It only
   replaces the part between `// LEVELMAKER START` and `// LEVELMAKER END`. **After any change
   to level.h's own code, re-export your level.** `levels/starter.level` is the starter level.
+  - A `.level` file holds a whole **world**: levels A, B, ... AA, AB (named by their order),
+    with `level`, `cell`, `power`, `exit`, and `gate 1 A B` lines. Files from before levels open
+    as level A; gate squares with no `exit` line get one (the first of their gate there).
+    A `gate A 1 B 4` line (two different numbers, from one earlier version) is refused.
+  - **Menus:** File (open, save, export) and View: the world view, and "Blocks in alphabetical
+    order", which switches the toolbar between two layouts:
+    - alphabetical (the default): each capital beside its lowercase letter, two pairs to a row
+      (`SORTED_PAIRS_PER_ROW`: 1 gives exactly two columns, but 31 rows, taller than the window),
+      then the digits. Letters and digits that aren't blocks yet are grayed out and do nothing.
+    - the old order: TILES' order, two columns.
+    The tools below them (delete, test, undo, preview, dark mode, world view) are the same in both.
+  - **The world view** (View menu, toolbar button, Ctrl+W, or the label in the top left corner):
+    each level is a square, joined to each level a gate number joins it to by lines through a
+    bubble with the number: on each side, a line for each square of that gate in that level (up
+    to 4, `LINES_PER_SIDE`). Click a level to edit it, drag it to move it, right-click it to
+    delete it (not A). Going into the world view switches the tool to `n`; pick the test tool
+    there, and clicking a level tests all of it. With one level, the corner says "Place a gate
+    to add a level".
+  - **Gates:** each gate number joins a level to one other, both ways, and two levels are joined
+    by one number. A level can have any number of squares of a gate, and each leads to one square
+    of that gate in the other level (its exit). Placing a gate:
+    - its number doesn't join this level to anything yet: it asks which level, a new one (its
+      gate in the middle of its first cell) or any it could join (its gate put in for you, near the
+      middle of its start's cell and off the edges);
+    - it does, and the other level has one square of it: it leads there, no question;
+    - it has several: it asks which, in a popup with a little map of both levels: the gate's
+      squares as dots, and arrows for where each leads (cyan from this level, gray from the
+      other, thick for the one you're choosing). Click a dot in the other level to choose it.
+      Right-click a gate to change where it leads (the same popup), or to go there.
+    Removing a gate square (painting over it, clearing it, deleting its cell): squares in the other
+    level that led to it lead to another one here instead (right-click them to choose). Removing
+    the last one removes the gate's squares there too, and the number no longer joins them.
+    Deleting a level removes the squares of its gates in other levels. There's never a gate that
+    leads nowhere. Under each gate: the level it leads to.
+  - One start (`u` or `U`) per level: placing another moves it.
+  - `p` can't be placed on a cell's border (it never spreads there either).
+  - **The test tool** tests the cells you pick (Shift+click several), or in the world view, a
+    whole level (one at a time), together with the rooms their gates lead to in other levels (and
+    those levels' `U` rooms), so you can go through gates and back. Gates leading anywhere else
+    are walls in the test. Picked cells are forgotten when you change levels.
+  - Notices (like what a removed gate changed elsewhere) stay on the status line until your next click.
+  - **The capacity tab:** RAM counts each kind of thing from whichever level has the most of
+    it (that's what the game keeps room for), plus every `9` and `8` in the world (see below);
+    storage counts every level. "More fit" is for the level you're editing. It also says what a new
+    level costs: its line in LEVELS, its first cell, and a gate square each way (189 bytes of
+    storage; no RAM, unless it becomes the biggest level).
+- **Levels in the game:** every level is compiled into `level.h` as constant data (flash, the
+  "storage" bar). Only the level being played is copied into RAM, whose arrays are sized to
+  the biggest level, worked out when the sketch is built (`LARGEST` in level.h). level.h's
+  build also checks that every gate's far end leads back to it, and that rooms are in order.
 - **Phones:** the page turns sideways by itself on a touch screen, with arrow pads on both
   sides: a big round A above the left pad, and a big round B above the right one, each as big
   as the pad's +. Both pads and the keyboard count as one set of
@@ -171,14 +222,18 @@ Nothing has been built yet: everything so far has run in the simulator.
   says who did it (a player, or `NOBODY`): moving walls, fire, other enemies, and pushing
   someone into fire give nobody a kill.
 
-**Dying and leaving, in multiplayer** (alone, dying resets the world instead)
+**Dying and leaving, in multiplayer** (alone, dying starts the level over: see Levels and gates)
 
 - Dying leaves a pile where you died (or on the nearest free square): your keys, which anyone
   can pick up, and your '9's and '8's, which only you can see and pick up, so you don't have to
   collect them all again. Someone else picking it up takes just the keys.
 - Leaving the game leaves only your keys. Your '9's and '8's go with you, including any
   waiting in your piles, so whoever gets your player number next doesn't find them.
-- There's room for 32 piles at once (`MAX_PILES`); past that, the oldest makes way.
+- There's room for 32 piles at once (`MAX_PILES`), in every level together; past that, the
+  oldest makes way. A pile stays in its level while you're elsewhere.
+- Walking into fire, your pile goes on the square you came from. And `nearestFreeSquare()`
+  walks outward from where you were (never through a wall or fire), so a pile is always
+  somewhere you can get to.
 
 **`H`**
 
@@ -222,12 +277,24 @@ Nothing has been built yet: everything so far has run in the simulator.
   an AEGIS shield, 3.7 s for 6. It wins first blood every time now. It survives a sword-only
   player backed into a corner (it shoots from range), reflecting alone (it dodges), BLAST from a
   corner (it dodges, forever: nobody gets hurt), and moving walls.
-- Its routes go through doorway squares: every open square on a shared edge, counted on each
-  side (a fully open edge is 18). Each costs 14 bytes (the meter rounds it to 20). Planning is
-  a search from doorway to doorway: each one it tries searches that whole room, then looks
-  through every doorway in the level for the ones in that room. So a bigger level costs more
-  per plan even for a short route. Could be cheaper: keep each room's doorways in a list,
-  and treat a run of side-by-side doorway squares as one.
+- Its routes go through doorways: each run of side-by-side open squares on a shared edge is
+  one doorway (`Entrance`: a room, a side, and its first and last square), counted from each
+  side, so a fully open edge is 2. It crosses anywhere along one (`canCross()`), not only at
+  its middle, so a closed door or someone in one square doesn't block a wide doorway. Each
+  costs 16 bytes (the meter rounds it to 20). Your 68-room idea1 level went from 1,120
+  doorway squares (22 KB) to 224 doorways (4.5 KB). Planning is a search from doorway to
+  doorway: each one it tries searches that whole room, then looks through every doorway in
+  the level for the ones in that room. Could be cheaper: keep each room's doorways in a list.
+- It never stands diagonally next to someone whose sword reaches the corners (two or more `8`s):
+  there you can hit it, but its sweep (the four squares beside it) can't reach you. Its routes go
+  round your corners, `hunterSafe()` counts them as unsafe (so it never steps, dodges, backs off,
+  or steps aside onto one, nor sweeps from one), and if it finds itself on one (you moved), it
+  leaves at once: on to your side if its way goes there, otherwise away from you. One function
+  says which squares those are, `cornerSword()`. This may change what `tests/game/hunter_kills.cpp`
+  measures for sword fighting: run it again.
+- An open `Q` could close on it any moment, so it only ever dashes through one
+  (`hunterSafe()` says an open `Q` is safe for a dash and no longer), and if it's in one, it
+  gets out at once, on along its way if it can.
 - It plans its whole route only when it needs to (entering a room, a new goal, a blocked
   exit, or once a second while other rooms are awake). Measured to be fast enough, so it
   doesn't use the ESP32's second core.
@@ -242,8 +309,46 @@ Nothing has been built yet: everything so far has run in the simulator.
 **Shared pieces of `game.cpp`** (use these rather than writing the same thing again):
 `nextSquare()` is one step that way, into the next room off an edge (players, `b`, pushes);
 `bareFloor()` is where an enemy may step or be pushed; `nearestFreeSquare()` is where players
-join and piles land; `silverNow()` is an enemy nothing can push or hurt right now; `shove()`
+join and piles land (by walking); `enterLevel()` is everything that happens coming into a level;
+`damageTile()` hurts whatever has health on a square (enemies and `o`); `ItemSet` is a set of
+`9`s and `8`s; `silverNow()` is an enemy nothing can push or hurt right now; `shove()`
 is what a shield does to whatever it's pointed at.
+
+**Levels and gates**
+
+- Walking into a gate asks everyone (players in the world, and the dead) whether to go: each
+  sees a cyan frame with dots for who's going, and any button changes their mind. The one who
+  walked in starts out going, so alone you go straight through. Nobody going: play resumes.
+  Everyone going: all go to the gate it's joined to. The world waits meanwhile. Anyone on the
+  title screen is asked once they leave it.
+- Each gate number joins two levels, both ways (`gates[]` in `Level`), and two levels are joined
+  by one number. A level can have any number of squares of a gate, each with its own `GateExit`:
+  the square of that gate in the other level it leads to. level.h's build checks all of that.
+- A level is loaded fresh each time you enter it: doors closed, enemies back, `9`s and `8`s
+  back except the ones each player already took.
+- What travels: what you're carrying, and your keys. Piles stay in their level.
+- **Spawning:** at the gate square you came in by, until someone finds the room with the `u`; then
+  at the `u`. A `U` overrides that: you spawn there, and every gate into its level leads there.
+- **Everyone dies:** the level starts over from where you came in (`restartLevel()`), everyone
+  with what they had when they entered (their `Kit`), at full health. Piles from earlier visits
+  stay. The whole game only starts over (level A, nothing) when everyone has left.
+- **Why RAM counts every `9` and `8` in the world:** each player remembers which ones they've
+  taken, in every level (so they don't come back when you return to a level), as one bit
+  each. There are 4 such lists per player (taken, carrying, and both as they were when you
+  entered the level), and every pile has one too (piles can hold `9`s and `8`s from any level).
+  So each `9` or `8` costs about 7 bytes of RAM (4 x 6 players + 32 piles = 56 bits), whichever
+  level it's in. Could be cheaper: piles listing their items instead (most hold a few) would
+  make it about 3 bytes.
+
+**`o`, `q`, and `Q`**
+
+- `o` looks exactly like a key door. 3 of your shots (`SHOT_DOOR_HP`) break it for good (until
+  its level is loaded again). Swords and enemy shots don't.
+- `q`: your sword or shots turn it blue for one whole blink (`SWITCH_ON_MS`, 500 ms). While
+  every `q` in a cell is blue, its `Q`s open. When one goes off, they close at once, killing
+  anyone (or any `b`) in them (`crushIn()`). Only a moving wall holds one open, until it moves
+  on. Like the yellow doors and buttons, a `Q` with no `q` (it never opens) and a `q` with no
+  `Q` are both allowed.
 
 **Line of sight:** walls, enemies, moving walls and `b` block every shooter's line of sight;
 fire and shields don't. So `e`, `h`, `H`, `P`, `b` (and the lasers) shoot at a raised shield,
@@ -287,6 +392,11 @@ stretches the picture and redraws once you stop, which fixed the lag at 31%.
   Your home WiFi did.
 - **An ESP32 joining a network:** tested only with a simulator acting as the ESP32.
 - **The Windows icon cache** may keep showing the old `gLevelMaker.exe` icon after a rebuild.
+- **Gate cyan `(0, 255, 255)` is close to player 1's light blue `(0, 200, 255)`:** check on the LEDs.
+- **The levels tests** (`tests/world/`) were written without the rest of `tests/` or `simulator/`
+  (they weren't in the zip), so they use their own stand-ins for Arduino and tkinter (the
+  Level Maker's window is driven through the stand-in: its logic is tested, not its looks).
+  Hook them into run_all.py, and check the old tests still pass with the new level.h format.
 - **Ideas mentioned, not done:**
   - Let the ESP32 join your home WiFi instead of the hotspot. It would need your WiFi
     details, and a way to find the host.
