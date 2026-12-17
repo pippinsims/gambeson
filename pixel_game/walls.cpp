@@ -31,7 +31,7 @@ bool moverAt(int cell, int x, int y)
 // every moving wall), and for 'x' and 'y', anything solid that isn't an enemy
 static bool wallStops(int cell, int x, int y, bool phases)
 {
-    return !inBounds(x, y) || shieldAt(cell, x, y) || (!phases && blocks(tileAt(cell, x, y)) && !isEnemy(tileAt(cell, x, y)));
+    return !inBounds(x, y) || shieldAt(cell, x, y) || (!phases && isBlocking(tileAt(cell, x, y)) && !isEnemy(tileAt(cell, x, y)));
 }
 
 // A moving wall (or a copy of one, see predictMovers) goes on to (x, y), or turns back

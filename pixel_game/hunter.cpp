@@ -116,7 +116,7 @@ static bool shotReaches(const Shot& s, int x, int y, int range)
         shotAhead(s, k, sx, sy);
         if(!inBounds(sx, sy)) return false;
         if(sx == x && sy == y) return true;
-        if(k > 0 && (blocks(tileAt(s.cell, sx, sy)) || moverAt(s.cell, sx, sy) || shieldAt(s.cell, sx, sy))) return false;
+        if(k > 0 && (isBlocking(tileAt(s.cell, sx, sy)) || moverAt(s.cell, sx, sy) || shieldAt(s.cell, sx, sy))) return false;
     }
     return false;
 }

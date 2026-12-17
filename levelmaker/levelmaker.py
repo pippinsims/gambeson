@@ -1044,7 +1044,7 @@ def test_player_header(keys, health, swords, power_ups):
              'void applyTestPlayer(Player& p) {',
              f'    p.keys = {keys};',
              f'    p.hp = p.maxHp = {health};',
-             f'    p.up.swords = {swords};']
+             f'    p.upgrades.swords = {swords};']
     lines += [f'    givePowerUp(p, POWER_{name}, false);' for name in power_ups]
     return '\n'.join(lines + ['}']) + '\n'
 

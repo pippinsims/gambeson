@@ -347,6 +347,7 @@ static void drawScores(const Player& viewer, uint32_t out[CELL_SIZE], bool gateB
 // =====================================================================
 // Every other screen
 // =====================================================================
+
 // A frame in the gate's color, around who's going
 static void drawGateScreen(const Player& viewer, uint32_t out[CELL_SIZE])
 {

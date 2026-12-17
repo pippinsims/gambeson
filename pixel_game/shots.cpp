@@ -112,7 +112,7 @@ bool inSight(int cell, int x, int y, int tx, int ty)
     if(g == 0) return false;
     for (int k = 1; k < steps; k++) {
         linePixel(x, y, dx / g, dy / g, k, px, py);
-        if(blocks(tileAt(cell, px, py)) || moverAt(cell, px, py) || hunterAt(cell, px, py)) return false;
+        if(isBlocking(tileAt(cell, px, py)) || moverAt(cell, px, py) || hunterAt(cell, px, py)) return false;
     }
     return true;
 }
@@ -210,7 +210,7 @@ static void hitWhatsThere(Shot& s)
     Hunter* hunter = hunterAt(s.cell, s.x, s.y);
     if(shield) shotHitsShield(s, *shield);
     else if(hunter) shotHitsHunter(s, *hunter);
-    else if(blocks(t) || moverAt(s.cell, s.x, s.y)) shotHitsTile(s, t);
+    else if(isBlocking(t) || moverAt(s.cell, s.x, s.y)) shotHitsTile(s, t);
     else shotHitsPeople(s);
 }
 

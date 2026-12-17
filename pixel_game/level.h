@@ -103,7 +103,7 @@ const TileLook TILE_LOOKS[] = {
 
 // Squares that stop players, ghosts, and projectiles: walls, enemies, doors of every kind,
 // switches, and gates
-inline bool blocks(char t)
+inline bool isBlocking(char t)
 {
     switch (t) {
         case T_WALL: case T_SECRET: case T_LASER: case T_LASER_WAIT:

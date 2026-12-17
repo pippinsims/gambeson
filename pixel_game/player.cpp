@@ -229,7 +229,7 @@ void step(Player& p, int dir)
 // holding to run on, or let go in the meantime to stop).
 static void leaveRoom(Player& p)
 {
-    if(p.ghost) ghostGone(p);
+    if(p.ghost) removeGhost(p);
     p.in.nextRunStep = millis() + RUN_ROOM_HOLD_MS;
 }
 
@@ -417,6 +417,7 @@ void shieldHit(Player& p, int hits)
 // =====================================================================
 // Ghost (C power)
 // =====================================================================
+
 void startGhost(Player& p)
 {
     p.ghost = true;
@@ -429,7 +430,7 @@ void startGhost(Player& p)
 // The ghost's gone (caught, ended, or left behind in another room). The shield your
 // body kept up while it was out goes down, unless you're holding B, and the ghost's
 // running stops with it (unless you have RUN yourself).
-void ghostGone(Player& p)
+void removeGhost(Player& p)
 {
     p.ghost = false;
     if(!p.shieldHold) p.shielded = false;
@@ -438,7 +439,7 @@ void ghostGone(Player& p)
 
 void killGhost(Player& p)
 {
-    ghostGone(p);
+    removeGhost(p);
     play(p, SND_DMG);
 }
 
@@ -459,7 +460,7 @@ static void teleportToGhost(Player& p)
 void endGhost(Player& p, bool teleport)
 {
     if(!p.ghost) return;
-    ghostGone(p);
+    removeGhost(p);
     Player* there = playerAt(p.cell, p.ghostX, p.ghostY);
     if(teleport && (!there || there == &p)) teleportToGhost(p);
 }
@@ -471,7 +472,7 @@ static bool ghostCanEnter(const Player& p, int x, int y)
     if(!inBounds(x, y) || moverAt(p.cell, x, y)) return false;
     char t = tileAt(p.cell, x, y);
     Player* there = playerAt(p.cell, x, y);
-    return !(blocks(t) && t != T_PINK) && (!there || there == &p);
+    return !(isBlocking(t) && t != T_PINK) && (!there || there == &p);
 }
 
 // The one thing a ghost picks up is your own '9's and '8's from your piles (even under a

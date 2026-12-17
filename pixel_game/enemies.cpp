@@ -158,7 +158,7 @@ static bool shootLinedUp(int cell, int i, bool seesGhosts, bool ignoresGhosting)
 static int openWays(int cell, int i)
 {
     int ways = 0, next;
-    for (int d = 0; d < 4; d++) if(beside(i, d, next) && !blocks(tiles[cell][next]) && !moverAt(cell, next % WIDTH, next / WIDTH)) ways |= 1 << d;
+    for (int d = 0; d < 4; d++) if(beside(i, d, next) && !isBlocking(tiles[cell][next]) && !moverAt(cell, next % WIDTH, next / WIDTH)) ways |= 1 << d;
     return ways;
 }
 

@@ -163,7 +163,7 @@ Player* playerAt(int cell, int x, int y) { return findPlayer([&](const Player& p
 
 int itemAt(int cell, int i) { return pickupId[cell][i] ? firstPickup + pickupId[cell][i] - 1 : -1; }
 
-bool walkable(int cell, int x, int y) { return !blocks(tileAt(cell, x, y)) && !moverAt(cell, x, y) && !playerAt(cell, x, y) && !shieldAt(cell, x, y) && !hunterAt(cell, x, y); }
+bool walkable(int cell, int x, int y) { return !isBlocking(tileAt(cell, x, y)) && !moverAt(cell, x, y) && !playerAt(cell, x, y) && !shieldAt(cell, x, y) && !hunterAt(cell, x, y); }
 
 // Floor with nothing on it: no tile, pile, moving wall, player, shield, or 'b'. Enemies
 // only ever step (or get pushed) onto bare floor.
@@ -171,7 +171,7 @@ bool bareFloor(int cell, int x, int y) { return inBounds(x, y) && tileAt(cell, x
 
 // Squares a player could ever walk across: nothing solid, and not fire (people, moving
 // walls and the like move, so they don't count)
-static bool canWalkThrough(char t) { return !blocks(t) && t != T_FIRE; }
+static bool canWalkThrough(char t) { return !isBlocking(t) && t != T_FIRE; }
 
 // Bare floor with no '9' or '8' on it either
 static bool freeSquare(int cell, int i) { return bareFloor(cell, i % WIDTH, i / WIDTH) && !pickupId[cell][i]; }
@@ -546,15 +546,6 @@ static void endVote()
     for (Player& p : players) if(p.inUse && p.voting) backFromVote(p);
 }
 
-static void comeThrough(Player& p)
-{
-    if(p.ghost) ghostGone(p);
-    p.voting = false;
-    p.screen.mode = SCR_PLAY;
-    spawnPlayer(p);
-    play(p, SND_TELEPORT);
-}
-
 // Everyone through the gate, to the square of it that it leads to (or to its level's 'U'), each
 // on the free square nearest it, with their keys and whatever they're carrying. Piles stay
 // in the old level, for when they're back. Anyone who was dead comes back on the way (with
@@ -562,13 +553,21 @@ static void comeThrough(Player& p)
 static void travel()
 {
     enterLevel(vote.toLevel, vote.to);
-    for (Player& p : players) if(p.inUse && (p.voting || p.spawned)) comeThrough(p);
+    for (Player& p : players) if(p.inUse && (p.voting || p.spawned)) 
+    {
+        if(p.ghost) removeGhost(p);
+        p.voting = false;
+        p.screen.mode = SCR_PLAY;
+        spawnPlayer(p);
+        play(p, SND_TELEPORT);
+    }
     vote = GateVote();
 }
 
 // =====================================================================
 // MARK: Piles
 // =====================================================================
+
 // A free pile, or else the oldest one
 static Pile* pileToUse()
 {
@@ -602,16 +601,17 @@ void dropBelongings(Player& p, bool upgradesToo)
     }
 }
 
-static void leaveKeysOnly(Pile& pile)
-{
-    pile.items = ItemSet();
-    pile.owner = -1;
-    pile.active = pile.keys > 0;
-}
-
 // Someone's leaving the game: the '9's and '8's waiting for them in piles go with them
 // (so whoever gets their player number next doesn't find them). The keys stay.
-static void forgetPiles(const Player& p) { for (Pile& pile : piles) if(pile.active && pile.owner == p.id) leaveKeysOnly(pile); }
+static void forgetPiles(const Player& p) 
+{ 
+    for (Pile& pile : piles) if(pile.active && pile.owner == p.id)
+    { 
+        pile.items = ItemSet();
+        pile.owner = -1;
+        pile.active = pile.keys > 0;
+    } 
+}
 
 // The pile on a square of the level being played, if there's one
 Pile* pileAt(int cell, int i)

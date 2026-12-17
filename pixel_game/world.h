@@ -54,6 +54,7 @@ inline bool due(unsigned long t) { return (long)(millis() - t) >= 0; }
 // =====================================================================
 // Types
 // =====================================================================
+
 // A list of N yes-or-no answers, one bit each
 template <int N> struct Bits {
     uint8_t bytes[N > 0 ? (N + 7) / 8 : 1];
@@ -251,8 +252,10 @@ struct GateVote { bool open; int toLevel; Spot to; bool travel; };   // travel: 
 inline const Level* level;                        // the level being played: the only one in RAM
 inline int levelNumber, numRooms;                 // ...its number in LEVELS, and how many rooms it has
 inline char tiles[LARGEST.rooms][CELL_SIZE];      // live copy of its rooms: doors open, enemies die, items go
-inline uint8_t pickupId[LARGEST.rooms][CELL_SIZE];   // '9's and '8's, kept apart from tiles (the floor under them is
-                                                  // just floor): 0 = none, otherwise its number in this level + 1
+
+// '9's and '8's, kept apart from tiles (the floor under them is
+// just floor): 0 = none, otherwise its number in this level + 1
+inline uint8_t pickupId[LARGEST.rooms][CELL_SIZE];   
 inline int firstPickup;                           // ...and this level's first one's number in the world (see PICKUPS)
 inline int8_t tileHp[LARGEST.rooms][CELL_SIZE];   // health of what's on each square: enemies, and 'o'
 inline bool roomAwake[LARGEST.rooms];             // a room only runs while a player (or an awake 'b') is in it
@@ -322,7 +325,7 @@ void pointShield(Player& p);
 void shieldHit(Player& p, int hits = 1);
 bool pushPlayer(Player& p, int dx, int dy);
 void startGhost(Player& p);
-void ghostGone(Player& p);
+void removeGhost(Player& p);
 void endGhost(Player& p, bool teleport);
 void killGhost(Player& p);
 void startSwing(Player& p);
