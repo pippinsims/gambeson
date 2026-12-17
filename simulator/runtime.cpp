@@ -99,6 +99,7 @@ size_t Print::printf(const char* format, ...) {
 WiFiClass WiFi;
 bool WiFiClass::softAP(const char*, const char*, int, int, int, bool) { return true; }
 IPAddress WiFiClass::softAPIP() { return IPAddress(127, 0, 0, 1); }
+bool WiFiClass::softAPConfig(IPAddress, IPAddress, IPAddress) { return true; }
 String IPAddress::toString() const {
     char text[16];
     snprintf(text, sizeof text, "%u.%u.%u.%u", bytes[0], bytes[1], bytes[2], bytes[3]);

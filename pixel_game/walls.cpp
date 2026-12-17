@@ -57,12 +57,11 @@ bool pushEnemy(int cell, int x, int y, int dx, int dy)
 
 // A moving wall reaching an enemy pushes it, or crushes it if it can't ('p' is never
 // pushed: the wall just destroys it). False if the wall should turn back instead: silver
-// enemies can't be crushed.
+// enemies, and the boss, can't be crushed.
 static bool wallHitsEnemy(int cell, int x, int y, int dx, int dy)
 {
-    char t = tileAt(cell, x, y);
-    if(t != T_PINK && pushEnemy(cell, x, y, dx, dy)) return true;
-    if(silverNow(cell, t)) return false;
+    if(tileAt(cell, x, y) != T_PINK && pushEnemy(cell, x, y, dx, dy)) return true;
+    if(uncrushable(cell, y * WIDTH + x)) return false;
     removeEnemy(cell, y * WIDTH + x);
     return true;
 }
@@ -142,14 +141,14 @@ static bool otherWallAt(const Ahead walls[], int n, int k, int x, int y)
     return false;
 }
 
-// One step of copy k, by the same rules as stepMover: it turns back at a silver enemy (it
-// can't crush one) and at another wall, but pushes nothing. The first step a wall reaches a
+// One step of copy k, by the same rules as stepMover: it turns back at what it can't crush
+// and at another wall, but pushes nothing. The first step a wall reaches a
 // square is noted in danger.
 static void stepAhead(int cell, Ahead walls[], int n, int k, int tick, uint8_t danger[CELL_SIZE])
 {
     Ahead& w = walls[k];
     int x = w.x + w.dx, y = w.y + w.dy;
-    bool turns = wallStops(cell, x, y, w.phases) || (!w.phases && (silverNow(cell, tileAt(cell, x, y)) || otherWallAt(walls, n, k, x, y)));
+    bool turns = wallStops(cell, x, y, w.phases) || (!w.phases && (uncrushable(cell, y * WIDTH + x) || otherWallAt(walls, n, k, x, y)));
     moveOrTurn(w, turns, x, y);
     if(!turns && !danger[y * WIDTH + x]) danger[y * WIDTH + x] = tick;
 }

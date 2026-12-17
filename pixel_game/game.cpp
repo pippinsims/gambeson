@@ -66,16 +66,12 @@ static void updateAwakeRooms()
     for (int c = 0; c < numRooms && !worldReset; c++) if(roomAwake[c]) updateRoom(c, moversDue);
 }
 
-// Everything that waits while everyone decides about a gate. Each part stops if everyone died.
+// Everything that waits while everyone decides about a gate, in order. Once everyone's died,
+// the rest wait for the next frame.
 static void updateWorld()
 {
-    updateRooms();
-    updateAwakeRooms();
-    if(!worldReset) 
-    {
-        updateHunters();
-        moveShots();
-    }
+    static void (*const parts[])() = {updateRooms, updateAwakeRooms, updateHunters, moveShots, updateLasers, updateBoss};
+    for (auto part : parts) if(!worldReset) part();
 }
 
 static void newPlayer(Player& p, int id)
@@ -165,6 +161,14 @@ int itemAt(int cell, int i) { return pickupId[cell][i] ? firstPickup + pickupId[
 
 bool walkable(int cell, int x, int y) { return !isBlocking(tileAt(cell, x, y)) && !moverAt(cell, x, y) && !playerAt(cell, x, y) && !shieldAt(cell, x, y) && !hunterAt(cell, x, y); }
 
+// A t on any square next to square i (up, down, left, or right)
+bool nextTo(int cell, int i, char t)
+{
+    int next;
+    for (int d = 0; d < 4; d++) if(beside(i, d, next) && tiles[cell][next] == t) return true;
+    return false;
+}
+
 // Floor with nothing on it: no tile, pile, moving wall, player, shield, or 'b'. Enemies
 // only ever step (or get pushed) onto bare floor.
 bool bareFloor(int cell, int x, int y) { return inBounds(x, y) && tileAt(cell, x, y) == T_EMPTY && !pileAt(cell, y * WIDTH + x) && walkable(cell, x, y); }
@@ -174,7 +178,7 @@ bool bareFloor(int cell, int x, int y) { return inBounds(x, y) && tileAt(cell, x
 static bool canWalkThrough(char t) { return !isBlocking(t) && t != T_FIRE; }
 
 // Bare floor with no '9' or '8' on it either
-static bool freeSquare(int cell, int i) { return bareFloor(cell, i % WIDTH, i / WIDTH) && !pickupId[cell][i]; }
+bool freeSquare(int cell, int i) { return bareFloor(cell, i % WIDTH, i / WIDTH) && !pickupId[cell][i]; }
 
 static void queueNeighbours(int i, int queue[], int& tail, bool seen[])
 {
@@ -212,7 +216,7 @@ static int nearestInLine(int cell, int x, int y)
 // The free square nearest (x, y): where players join, and where piles land. Nearest by
 // walking, so it's always somewhere you can get to from (x, y). If no free square can be
 // walked to, the nearest in a straight line; -1 if the room has none at all.
-static int nearestFreeSquare(int cell, int x, int y)
+int nearestFreeSquare(int cell, int x, int y)
 {
     int walked = nearestWalkedTo(cell, y * WIDTH + x);
     return walked >= 0 ? walked : nearestInLine(cell, x, y);
@@ -246,9 +250,9 @@ unsigned long& actTimer(int cell, int i)
 // MARK: Levels
 // =====================================================================
 
-// Starts, moving walls, '9's and '8's, and 'b's aren't squares: they're kept apart from the
-// tiles (or found in the map), and the floor under them is just floor
-static bool keptApart(char t) { return isStart(t) || isMover(t) || isPickup(t) || t == T_HUNTER; }
+// Starts, moving walls, '9's and '8's, 'b's, and the boss aren't squares: they're kept apart
+// from the tiles (or found in the map), and the floor under them is just floor
+static bool keptApart(char t) { return isStart(t) || isMover(t) || isPickup(t) || t == T_HUNTER || t == T_BOSS; }
 
 // '9's and '8's are numbered in the same order as PICKUPS in level.h
 static void loadSquare(int c, int i, char t, int& pickups)
@@ -283,11 +287,13 @@ static void loadLevel(int number)
     resetGuards();
     loadEntrances();
     clearShots(-1);
+    clearLasers(-1);
+    readyBoss();
 }
 
 // Where this character first is in the level's map, as it was built. False (and nothing
 // changed) if it isn't there.
-static bool findTile(char t, int& cell, int& x, int& y)
+bool findTile(char t, int& cell, int& x, int& y)
 {
     for (int c = 0; c < numRooms; c++) {
         const char* at = strchr(level->rooms[c].map, t);
@@ -400,21 +406,22 @@ static void wakeRoom(int c)
     wakeEnemies(c);
 }
 
-// Going to sleep: it gives its timers back, its shots vanish, its moving walls go back to
-// where they started, and its switches go off
+// Going to sleep: it gives its timers back, its shots and lasers vanish, its moving walls go
+// back to where they started, and its switches go off
 static void sleepRoom(int c)
 {
     roomSlot[c] = -1;
     clearShots(c);
+    clearLasers(c);
     resetMovers(c);
     updateSwitches(c, true);
 }
 
-// Rooms with a player in them, or an awake 'b' (it keeps its room going)
+// Rooms with a player in them, or an awake 'b' (it keeps its room going, unless it's confined there)
 static void markOccupied(bool occupied[])
 {
     for (Player& p : players) if(inWorld(p)) occupied[p.cell] = true;
-    for (int k = 0; k < numHunters; k++) if(hunters[k].alive && hunters[k].awake) occupied[hunters[k].cell] = true;
+    for (int k = 0; k < numHunters; k++) if(hunters[k].alive && hunters[k].awake && !hunters[k].confined) occupied[hunters[k].cell] = true;
 }
 
 // A room runs while someone is in it. And the first player into the room with the 'u'
@@ -490,12 +497,15 @@ static const GateExit* exitAt(int cell, int x, int y)
     return nullptr;
 }
 
-// A gate that leads nowhere is just a wall
+// Someone is in the boss's locked room (see lockedIn): everyone going through a gate would take them out of it
+static bool anyoneLockedIn() { return findPlayer([](const Player& p) { return inWorld(p) && lockedIn(p.cell); }); }
+
+// A gate that leads nowhere is just a wall, and so is every gate while anyone's locked in
 void enterGate(Player& p, int cell, int x, int y)
 {
     int to = level->gates[tileAt(cell, x, y) - '1'];
     const GateExit* exit = exitAt(cell, x, y);
-    if(to < 0 || !exit) return;
+    if(to < 0 || !exit || anyoneLockedIn()) return;
     vote = {true, to, {exit->toCellX, exit->toCellY, exit->toX, exit->toY}, false};
     for (Player& other : players) if(asked(other)) askAboutGate(other, &other == &p);
     countVotes();

@@ -22,6 +22,7 @@ const char T_GUARD      = 'H';   // red: walks like E, shoots like e. Attacked: 
 const char T_PINK       = 'p';   // doesn't move: spreads onto the squares around it. 3 health
 const char T_ANGLER     = 'P';   // like an 'e', but it shoots along the pixel line to you, at any angle
 const char T_HUNTER     = 'b';   // hunts the nearest player through every room (see hunter.cpp)
+const char T_BOSS       = 'B';   // the boss: one in a level at most, and never in the first (see boss.cpp)
 const char T_KEY        = 'd';
 const char T_KEY_DOOR   = 'D';   // walk into it with a key to open it
 const char T_SHOT_DOOR  = 'o';   // looks like a key door: shoot it SHOT_DOOR_HP times and it's gone
@@ -41,6 +42,9 @@ const int NUM_GATES = 6;
 // Never in a map: what the game turns a 'q' into while it's on, and a 'Q' into while it's open
 const char T_SWITCH_ON   = '+';
 const char T_SWITCH_OPEN = '_';
+// ...and what the boss's body is while touching him kills you, and while he fires lasers
+const char T_BOSS_DEATH  = '&';
+const char T_BOSS_LASER  = '*';
 
 inline bool isDoor(char t)    { return t >= 'I' && t <= 'M'; }
 inline bool isButton(char t)  { return t >= 'i' && t <= 'm'; }
@@ -51,6 +55,7 @@ constexpr bool isGate(char t)   { return t >= '1' && t < '1' + NUM_GATES; }
 constexpr bool isStart(char t)  { return t == T_PLAYER || t == T_SPAWN_ALL; }
 constexpr bool isPickup(char t) { return t == T_POWERUP || t == T_SWORD; }
 constexpr bool isMover(char t) { return t == T_MOVER_X || t == T_MOVER_Y || t == T_PHASER_X || t == T_PHASER_Y; }
+constexpr bool isBossBody(char t) { return t == T_BOSS_DEATH || t == T_BOSS_LASER; }   // (as an H or an h, he's that tile)
 
 // =====================================================================
 // How each map character looks in the game. Gambeson Level Maker's color preview
@@ -59,7 +64,7 @@ constexpr bool isMover(char t) { return t == T_MOVER_X || t == T_MOVER_Y || t ==
 //   LOOK_BLINK       this color, then off, switching every BLINK_MS
 //   LOOK_FAST_BLINK  the same, every SWORD_BLINK_MS
 //   LOOK_FIRE        flickering FIRE_RGB
-//   LOOK_EMERALD     shimmering COLOR_EMERALD with the glint
+//   LOOK_EMERALD     shimmering in the level's wall colors (WALL_COLORS), with the glint
 //   LOOK_PINK        flickering PINK_RGB, with COLOR_PINK_GLINT sweeping in from any corner
 // Anything not listed (like empty floor, or an open 'Q') is off.
 // =====================================================================
@@ -84,6 +89,8 @@ const TileLook TILE_LOOKS[] = {
     {T_PINK,       LOOK_PINK,       0},
     {T_ANGLER,     LOOK_SOLID,      COLOR_ANGLER},
     {T_HUNTER,     LOOK_SOLID,      COLOR_HUNTER},
+    {T_BOSS,       LOOK_SOLID,      COLOR_BOSS_GUARD},   // (only the Level Maker shows this one: in the game, he has a look
+                                                         // for each of his states, see BOSS_TURNS in boss.cpp)
     {T_SILVER,     LOOK_SOLID,      COLOR_SILVER},
     {T_KEY,        LOOK_BLINK,      COLOR_KEY},
     {T_KEY_DOOR,   LOOK_SOLID,      COLOR_KEY},
@@ -109,6 +116,7 @@ inline bool isBlocking(char t)
         case T_WALL: case T_SECRET: case T_LASER: case T_LASER_WAIT:
         case T_ENEMY: case T_CHASER: case T_SILVER: case T_GUARD: case T_PINK: case T_ANGLER:
         case T_KEY_DOOR: case T_SHOT_DOOR: case T_SWITCH: case T_SWITCH_ON: case T_SWITCH_DOOR:
+        case T_BOSS_DEATH: case T_BOSS_LASER:
             return true;
         default:
             return isDoor(t) || isGate(t);
@@ -143,6 +151,8 @@ struct PowerUpSpot { int cellX, cellY, x, y; PowerUp power; };
 // (the Level Maker never makes one).
 // The game starts in LEVELS[0]. Only the level being played is copied into RAM; the
 // rest stay in the program's storage until a gate loads one.
+// Each level has its own wall colors (see WALL_COLORS in pixel_config.h), and can be nightcloaked
+// (see COLOR_NIGHT there). A level from before those were here has green walls and isn't.
 // =====================================================================
 struct Cell { int x, y; char map[CELL_SIZE + 1]; };
 // A gate square, and the square it leads to in the other level (rooms by grid position)
@@ -152,6 +162,8 @@ struct Level {
     const PowerUpSpot* powerUps; int numPowerUps;   // which power-up each of its '9's gives
     const GateExit* exits; int numExits;            // where each of its gate squares leads
     int8_t gates[NUM_GATES];                        // which level each gate number joins: gates[0] for '1', and so on
+    WallColor walls;
+    bool nightcloaked;
 };
 // How many things an array holds (for the level lists below)
 template <typename T, int N> constexpr int lengthOf(const T (&)[N]) { return N; }
@@ -251,7 +263,7 @@ constexpr Cell ROOMS_A[] = {
         "wwwwwwwww"},
     {3, 1,
         "wwnwwwnww"
-        "wnnwnnnnw"
+        "1nnwnnnnw"
         "wwwwnnnnw"
         "wnnnynnnw"
         "wnnnnnnnw"
@@ -282,13 +294,101 @@ constexpr PowerUpSpot POWER_UPS_A[] = {
 };
 // Where each gate square leads: {cell x, cell y, square x, square y,  the same, in the level it joins}
 constexpr GateExit EXITS_A[] = {
-    {0, 0, -1, -1,  0, 0, -1, -1},   // no gates in this level
+    {3, 1, 0, 1,  0, 0, 4, 4},
 };
 
-// Every level. The game starts in the first. The last list is which level each gate number joins
-// ('1' first): another level, by its place in this list from 0, or -1.
+// Level B
+constexpr Cell ROOMS_B[] = {
+    {-2, 0,
+        "wwwwwwwww"
+        "wnnnnnnnw"
+        "wnynnnnnw"
+        "wnnnnnnnw"
+        "wnnn2nnnn"
+        "wnnnnnnnw"
+        "wnnnnnnnw"
+        "wnnnfnynw"
+        "wwwwwwwww"},
+    {-1, 0,
+        "wwwwwwwww"
+        "wnnnennfw"
+        "wnnnnnnnw"
+        "wwwfnnnnw"
+        "nnnnnnnnn"
+        "fwwfnnnnw"
+        "wnnnnnnnw"
+        "wnnnnnnfw"
+        "wwwwwwwww"},
+    {0, 0,
+        "wwwwwwwww"
+        "wnnnnnwdJ"
+        "wnnnnnwfn"
+        "wnnnnnwww"
+        "Dnnn1nnnn"
+        "wnnnnnwww"
+        "wnnnnnwjn"
+        "wfnnnnwwn"
+        "wwwwwwwww"},
+    {1, 0,
+        "wwwwwwwww"
+        "nEEnnnnfw"
+        "nEEnnnenw"
+        "wwfnnnnnw"
+        "nnnnnnnnw"
+        "wwwfnnnnw"
+        "nnnnnnnnw"
+        "npnnnnnnw"
+        "wwwwwwwww"},
+};
+// Which power-up each '9' gives: {cell x, cell y, square x, square y, power-up}
+constexpr PowerUpSpot POWER_UPS_B[] = {
+    {0, 0, -1, -1, PowerUp(0)},   // no 9s in this level
+};
+// Where each gate square leads: {cell x, cell y, square x, square y,  the same, in the level it joins}
+constexpr GateExit EXITS_B[] = {
+    {-2, 0, 4, 4,  0, 0, 4, 4},
+    {0, 0, 4, 4,  3, 1, 0, 1},
+};
+
+// Level C
+constexpr Cell ROOMS_C[] = {
+    {0, 0,
+        "nnnnnnnnn"
+        "nnwnnnwnn"
+        "nwnnnnwwn"
+        "wnnnnnnww"
+        "wnnn2nnnn"
+        "wnnnnnnww"
+        "nwnnnnwwn"
+        "nnwnnnwnn"
+        "nnnnnnnnn"},
+    {1, 0,
+        "wwwwwwwww"
+        "wnnnnnnnw"
+        "wnnnBnnnw"
+        "wnnnnnnnw"
+        "nnnnnnnnw"
+        "wnnnnnnnw"
+        "wnnnnnnnw"
+        "wnnnnnnnw"
+        "wwwwwwwww"},
+};
+// Which power-up each '9' gives: {cell x, cell y, square x, square y, power-up}
+constexpr PowerUpSpot POWER_UPS_C[] = {
+    {0, 0, -1, -1, PowerUp(0)},   // no 9s in this level
+};
+// Where each gate square leads: {cell x, cell y, square x, square y,  the same, in the level it joins}
+constexpr GateExit EXITS_C[] = {
+    {0, 0, 4, 4,  -2, 0, 4, 4},
+};
+
+// Every level. The game starts in the first. The list in it is which level each gate number joins
+// ('1' first): another level, by its place in this list from 0, or -1. Then its wall colors, and
+// whether it's nightcloaked.
 constexpr Level LEVELS[] = {
-    {ROOMS_A, lengthOf(ROOMS_A), POWER_UPS_A, lengthOf(POWER_UPS_A), EXITS_A, lengthOf(EXITS_A), {-1, -1, -1, -1, -1, -1}},   // A
+    {ROOMS_A, lengthOf(ROOMS_A), POWER_UPS_A, lengthOf(POWER_UPS_A), EXITS_A, lengthOf(EXITS_A), {1, -1, -1, -1, -1, -1}, WALLS_GREEN, false},   // A: gate 1 to B
+    {ROOMS_B, lengthOf(ROOMS_B), POWER_UPS_B, lengthOf(POWER_UPS_B), EXITS_B, lengthOf(EXITS_B), {0, 2, -1, -1, -1, -1}, WALLS_BLUE, true},   // B: gate 1 to A, 2 to C, nightcloaked
+    {ROOMS_C, lengthOf(ROOMS_C), POWER_UPS_C, lengthOf(POWER_UPS_C), EXITS_C, lengthOf(EXITS_C), {-1, 1, -1, -1, -1, -1}, WALLS_PURPLE, false},   // C: gate 2 to B
 };
 // LEVELMAKER END
 const int NUM_LEVELS = lengthOf(LEVELS);
@@ -411,26 +511,27 @@ template <typename Use> constexpr void forEachEntrance(const Level& level, Use u
 
 // How much of everything a level has. The game keeps room for the most of each that
 // any level has (LARGEST): moving walls, '9's and '8's, 'b's (each moves on its own,
-// see hunter.cpp), and entrances.
-struct LevelSize { int rooms, movers, pickups, hunters, entrances; };
+// see hunter.cpp), bosses, and entrances.
+struct LevelSize { int rooms, movers, pickups, hunters, bosses, entrances; };
 
 constexpr void countSquare(LevelSize& size, char t)
 {
     size.movers += isMover(t);
     size.pickups += isPickup(t);
     size.hunters += t == T_HUNTER;
+    size.bosses += t == T_BOSS;
 }
 
 constexpr LevelSize measure(const Level& level)
 {
-    LevelSize size = {level.numRooms, 0, 0, 0, 0};
+    LevelSize size = {level.numRooms, 0, 0, 0, 0, 0};
     for (int c = 0; c < level.numRooms; c++) for (char t : level.rooms[c].map) countSquare(size, t);
     forEachEntrance(level, [&size](int, int, int, int, int) { size.entrances++; });
     return size;
 }
 
 constexpr int most(int a, int b) { return a > b ? a : b; }
-constexpr LevelSize larger(LevelSize a, LevelSize b) { return {most(a.rooms, b.rooms), most(a.movers, b.movers), most(a.pickups, b.pickups), most(a.hunters, b.hunters), most(a.entrances, b.entrances)}; }
+constexpr LevelSize larger(LevelSize a, LevelSize b) { return {most(a.rooms, b.rooms), most(a.movers, b.movers), most(a.pickups, b.pickups), most(a.hunters, b.hunters), most(a.bosses, b.bosses), most(a.entrances, b.entrances)}; }
 
 constexpr LevelSize largestLevel()
 {
@@ -440,6 +541,17 @@ constexpr LevelSize largestLevel()
 }
 constexpr LevelSize LARGEST = largestLevel();
 static_assert(LARGEST.pickups <= 255, "A level can have up to 255 '9's and '8's in all");
+static_assert(LARGEST.bosses <= 1, "A level can have one boss ('B') at most");
+#ifndef GAMBESON_TEST   // (the Level Maker's test tool puts the level being tested first, boss and all)
+static_assert(measure(LEVELS[0]).bosses == 0, "The first level (A) can't have a boss ('B')");
+#endif
+
+constexpr bool wallsChosen()
+{
+    for (const Level& level : LEVELS) if(level.walls < 0 || level.walls >= NUM_WALL_COLORS) return false;
+    return true;
+}
+static_assert(wallsChosen(), "Each level's walls need to be one of the WallColors in pixel_config.h");
 
 // Every '9' and '8' in the world has a number, so each player can remember which ones
 // they've taken (in any level) with one bit each. A level's are numbered from

@@ -27,3 +27,5 @@ inline constexpr Note SND_DMG[]        = { {600, 6}, {420, 6}, {300, 7}, {210, 8
 inline constexpr Note SND_DIE[]        = { {400, 80}, {300, 80}, {200, 80}, {100, 250} };
 inline constexpr Note SND_GATE[]       = { {1047, 50}, {1568, 50}, {2093, 50}, {3136, 140} };
 inline constexpr Note SND_SWITCH[]     = { {1568, 30}, {2093, 50} };
+inline constexpr Note SND_LASER[]      = { {3000, 20}, {NOISE, 50} };
+inline constexpr Note SND_BOSS_DIE[]   = { {1568, 80}, {1047, 80}, {523, 80}, {262, 120}, {NOISE, 300} };

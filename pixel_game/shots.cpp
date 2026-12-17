@@ -153,24 +153,28 @@ static bool shotHits(Shot& s, Player& p)
 // Except whoever fired it
 static void shotHitsPeople(Shot& s) { for (Player& p : players) if(inRoom(p, s.cell) && p.id != s.byPlayer && shotHits(s, p)) return; }
 
-// A silver enemy's own shot, reflected back, destroys it
-static void killSilver(Shot& s, char& t)
+// A silver enemy's own shot, reflected back, destroys it (the boss, as an 'h': it hurts him)
+static void killSilver(Shot& s, int i)
 {
-    t = T_EMPTY;
+    if(bossOn(s.cell, i)) {
+        hurtBoss(SHOT_DAMAGE, s.byPlayer);
+        return;
+    }
+    removeEnemy(s.cell, i, s.byPlayer);
     playIn(s.cell, SND_SILVER_DIE);
-    creditKill(s.byPlayer);
 }
 
-// Players' shots damage enemies and 'o' (an H with its shield up: only reflected ones), and
-// turn switches on
-static void shotHitsTile(Shot& s, char& t)
+// Players' shots damage enemies and 'o' (an H with its shield up: only reflected ones), turn
+// switches on, and strike the boss's own body
+static void shotHitsTile(Shot& s, char t)
 {
     int i = s.y * WIDTH + s.x;
     s.active = false;
     if(s.kind == SHOT_ENEMY) return;
     if((hasHealth(t) || t == T_SHOT_DOOR) && (s.kind == SHOT_REFLECTED || !silverNow(s.cell, t))) damageTile(s.cell, s.x, s.y, SHOT_DAMAGE, s.byPlayer);
     else if(isSwitch(t)) switchOn(s.cell, i);
-    else if(t == T_SILVER && s.kind == SHOT_REFLECTED && s.fromTile == i) killSilver(s, t);
+    else if(t == T_SILVER && s.kind == SHOT_REFLECTED && s.fromTile == i) killSilver(s, i);
+    else if(isBossBody(t)) bossStruck(s.byPlayer);
 }
 
 // A shield stops any shot (one from a 'b' breaks it)
@@ -205,7 +209,7 @@ static void shotHitsHunter(Shot& s, Hunter& h)
 
 static void hitWhatsThere(Shot& s)
 {
-    char& t = tileAt(s.cell, s.x, s.y);
+    char t = tileAt(s.cell, s.x, s.y);
     Player* shield = shieldAt(s.cell, s.x, s.y);
     Hunter* hunter = hunterAt(s.cell, s.x, s.y);
     if(shield) shotHitsShield(s, *shield);

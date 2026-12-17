@@ -9,8 +9,11 @@
 //   player.cpp   power-ups, moving, getting hurt and dying, the shield, the ghost, the sword
 //   enemies.cpp  e E h H P p z Z: their turns, aiming, H's silver shield, p spreading
 //   walls.cpp    moving walls (x y X Y), and switch doors (q Q)
-//   hunter.cpp   b: planning routes, staying safe, its sweep, being hurt
+//   hunter.cpp   b: what it does, staying safe, its sweep, being hurt
+//   routes.cpp   b's routes: the level's entrances, and planning its way through them
+//   boss.cpp     B: his room, his states, and what he spawns
 //   shots.cpp    projectiles, straight and slanted, and line of sight
+//   lasers.cpp   lasers: a whole line at once, warning first, then burning
 //   screens.cpp  text screens, pictures, the health counter, letters, and sound
 //   draw.cpp     what each player sees: colors, textures, rooms, screens, and the scoreboard
 #pragma once
@@ -239,7 +242,23 @@ struct Hunter {
     // in this room, -2 = none planned), planned from which room, toward which, and when
     int routeExit = -2, routeCell, routeGoalCell;
     unsigned long routeAt;
+    bool confined;                      // the boss, or one he spawned: it never leaves its room, only hunts
+                                        // who's in there, and doesn't keep the room awake by itself
 };
+
+// A laser (see lasers.cpp): a line of squares from (x, y), going (dx, dy). It warns (blinking
+// dimly) 'warnings' times, then burns everything in it, LASER_DAMAGE every LASER_TICK_MS.
+struct Laser {
+    bool active;
+    int cell;
+    int8_t x, y, dx, dy;
+    uint8_t length, warnings, burns;   // burns: how many times it's hurt what's in it so far
+    unsigned long start;
+};
+enum { LASER_DARK, LASER_WARNING, LASER_BURNING };   // how a laser looks right now (see laserLight)
+
+// Where a 'b' is headed: any of the goal squares in room 'cell' (-1: nowhere), stepping every 'pace'
+struct Aim { bool goal[CELL_SIZE]; int cell; unsigned long pace; };
 
 // Gates: someone walked into one, and everyone is deciding whether to go through it
 struct GateVote { bool open; int toLevel; Spot to; bool travel; };   // travel: everyone's going, at the next frame
@@ -269,12 +288,22 @@ inline Shot shots[MAX_SHOTS];
 inline Mover movers[LARGEST.movers > 0 ? LARGEST.movers : 1];
 inline int numMovers;
 inline unsigned long nextMoverStep;               // when every awake room's moving walls step next
-inline Hunter hunters[LARGEST.hunters > 0 ? LARGEST.hunters : 1];
+inline Hunter hunters[LARGEST.hunters + LARGEST.bosses > 0 ? LARGEST.hunters + LARGEST.bosses : 1];   // (one more for the boss: see boss.cpp)
 inline int numHunters;
+const int MAX_LASERS = 2 * WIDTH;                 // lasers at once (a boss's grid of them is the most)
+inline Laser lasers[MAX_LASERS];
 inline GateVote vote;
 inline bool worldReset;                           // everyone died this frame: stop what you're doing
 
 inline char& tileAt(int cell, int x, int y) { return tiles[cell][y * WIDTH + x]; }
+
+// A random square of a room that passes 'test', or -1 if none does
+template <typename Test> int randomSquare(Test test)
+{
+    int options[CELL_SIZE], n = 0;
+    for (int i = 0; i < CELL_SIZE; i++) if(test(i)) options[n++] = i;
+    return n > 0 ? options[random(n)] : -1;
+}
 
 // The first player who passes 'test', or null
 template <typename Test> Player* findPlayer(Test test)
@@ -289,8 +318,12 @@ template <typename Test> Player* findPlayer(Test test)
 // game.cpp: the world's squares
 Player* playerAt(int cell, int x, int y);
 int itemAt(int cell, int i);                      // the '9' or '8' on a square, by its number in the world, or -1
+bool findTile(char t, int& cell, int& x, int& y);   // where this character first is in the level as it was built
 bool walkable(int cell, int x, int y);            // can a player step onto it?
+bool nextTo(int cell, int i, char t);             // is there a t next to square i (up, down, left, or right)?
 bool bareFloor(int cell, int x, int y);           // floor with nothing on it: where enemies may step or be pushed
+bool freeSquare(int cell, int i);                 // ...and no '9' or '8' either
+int nearestFreeSquare(int cell, int x, int y);
 bool nextSquare(int cell, int x, int y, int dx, int dy, int& toCell, int& toX, int& toY);   // one step that way
 Player* shieldAt(int cell, int x, int y);         // whose shield is on this square, if anyone's
 unsigned long& actTimer(int cell, int i);         // when this square last acted (an enemy, or a 'q')
@@ -342,6 +375,8 @@ void resetGuards();
 void wakeEnemies(int cell);
 void damageTile(int cell, int x, int y, int damage, int by);
 void removeEnemy(int cell, int i, int by = NOBODY);
+void placeEnemy(int cell, int i, char t);
+bool uncrushable(int cell, int i);                // what a moving wall can't push or crush: it turns back
 int dirTowards(int x, int y, int tx, int ty);
 int linedUp(int cell, int x, int y, bool seesGhosts = false, bool ignoresGhosting = false);
 bool fireWays(int cell, int x, int y, int ways, int fromTile, bool fromHunter = false);
@@ -361,13 +396,32 @@ void updateSwitches(int cell, bool emptied);
 
 // hunter.cpp
 void addHunter(int cell, int i);
-void loadEntrances();
+int hunterCost(int cell, int i);                  // what it costs a 'b' to get onto a square (0: it can't)
+const Player* cornerSword(int cell, int x, int y);   // someone whose sword can hit a 'b' there, where its sweep can't reach them
 Hunter* hunterAt(int cell, int x, int y);
 void updateHunters();
 void hurtHunter(Hunter& h, int damage, int awayX, int awayY, int by);
 void killHunter(Hunter& h, int by);
 bool pushHunter(Hunter& h, int dx, int dy);
 bool sweepSquare(const Hunter& h, int step, int& x, int& y);
+void wakeHunter(Hunter& h, int cell, int i, int hp, bool confined);
+
+// routes.cpp
+void loadEntrances();
+int distanceAcross(int cellA, int a, int cellB, int b);   // how far apart two squares are, across the whole level
+bool planStep(Hunter& h, const Aim& aim, int& stepCell, int& stepSquare);   // its next step toward where it's headed
+
+// boss.cpp
+void readyBoss();                                 // a level's just been loaded: its boss (if it has one) is ready
+bool lockedIn(int cell);                          // nobody in this room can leave it, any way at all (the boss's, while he's alive)
+bool bossOn(int cell, int i);                     // is the boss's body this square (as an H, h, or his own)?
+void enemyMoved(int cell, int from, int to);      // an enemy moved (to -1: it's gone)
+void hurtBoss(int damage, int by);
+void bossStruck(int by);                          // a player hit his body
+bool bossHunter(const Hunter& h);                 // is this 'b' the boss?
+const TileLook* bossLook();                       // how he looks right now (see BOSS_TURNS)
+void killBoss(int by);
+void updateBoss();
 
 // shots.cpp
 Shot* fireShot(int cell, int x, int y, int dx, int dy, int kind, int fromTile, int byPlayer, bool fromHunter = false);
@@ -381,6 +435,13 @@ void clearShots(int cell);
 void forgetShots(int byPlayer);
 void moveShots();
 void checkShots(int cell);
+
+// lasers.cpp
+void fireLaser(int cell, int x, int y, int dx, int dy);
+bool lasersIn(int cell);
+void clearLasers(int cell);
+int laserLight(const Laser& l);
+void updateLasers();
 
 // screens.cpp
 void showText(Player& p, const char* text, bool thenHealth);
@@ -402,6 +463,7 @@ template <int N> void playIn(int cell, const Note (&notes)[N]) { playInRoom(cell
 
 // draw.cpp
 void setupTextures();
+uint32_t lookColor(const TileLook& look, int x, int y);   // a look's color right now (on square (x, y), for textures)
 void updateTextures();
 void drawRoom(const Player& viewer, uint32_t out[CELL_SIZE]);
 void drawScreen(const Player* viewer, const Screen& s, uint32_t out[CELL_SIZE]);

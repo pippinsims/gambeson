@@ -65,14 +65,29 @@ void wakeEnemies(int cell)
 // =====================================================================
 // Being hurt
 // =====================================================================
-// An enemy is gone: killed (by gets the kill), or crushed or swept away (by NOBODY)
+// An enemy is gone: killed (by gets the kill), or crushed or swept away (by NOBODY). The
+// boss's body never goes this way (see hurtBoss).
 void removeEnemy(int cell, int i, int by)
 {
+    if(bossOn(cell, i)) return;
     tiles[cell][i] = T_EMPTY;
     tileHp[cell][i] = 0;
+    enemyMoved(cell, i, -1);
     creditKill(by);
     playIn(cell, SND_DMG);
 }
+
+// A new enemy on a square (spawned, or 'p' spreading): full health, and its turn starts now
+void placeEnemy(int cell, int i, char t)
+{
+    tiles[cell][i] = t;
+    tileHp[cell][i] = ENEMY_HP;
+    actTimer(cell, i) = millis();
+    setGuardShot(cell, i, false);
+}
+
+// Silver enemies, and the boss's body
+bool uncrushable(int cell, int i) { return silverNow(cell, tiles[cell][i]) || bossOn(cell, i); }
 
 static void breakShotDoor(int cell, int i)
 {
@@ -81,10 +96,15 @@ static void breakShotDoor(int cell, int i)
 }
 
 // Whatever's on a square with health (an enemy, or an 'o') loses some, and at none it's
-// gone. by: the player who did it (killing an enemy counts for them), or NOBODY.
+// gone. by: the player who did it (killing an enemy counts for them), or NOBODY. The boss's
+// body passes it on to him.
 void damageTile(int cell, int x, int y, int damage, int by)
 {
     int i = y * WIDTH + x;
+    if(bossOn(cell, i)) {
+        hurtBoss(damage, by);
+        return;
+    }
     tileHp[cell][i] -= damage;
     if(tileHp[cell][i] > 0) playIn(cell, SND_DMG);
     else if(tiles[cell][i] == T_SHOT_DOOR) breakShotDoor(cell, i);
@@ -99,6 +119,7 @@ void moveEnemy(int cell, int from, int to)
     actTimer(cell, to) = actTimer(cell, from);
     setGuardShot(cell, to, guardHasShot(cell, from));
     tiles[cell][from] = T_EMPTY;
+    enemyMoved(cell, from, to);
 }
 
 // =====================================================================
@@ -261,19 +282,12 @@ static bool heldShieldAt(int cell, int x, int y)
     return shield && !(shield->x == x && shield->y == y);
 }
 
-static bool nextToPink(int cell, int i)
-{
-    int next;
-    for (int d = 0; d < 4; d++) if(beside(i, d, next) && tiles[cell][next] == T_PINK) return true;
-    return false;
-}
-
 // Open floor (or a player) next to a 'p', and not on the room's border
 static bool pinkCanSpreadTo(int cell, int i)
 {
     int x = i % WIDTH, y = i / WIDTH;
     if(onBorder(x, y) || tiles[cell][i] != T_EMPTY || moverAt(cell, x, y) || pileAt(cell, i) || hunterAt(cell, x, y) || heldShieldAt(cell, x, y)) return false;
-    return nextToPink(cell, i);
+    return nextTo(cell, i, T_PINK);
 }
 
 // Spreading onto a player stops there and hurts them (every time, even right after
@@ -289,19 +303,15 @@ static bool stopsPink(Player& p, int cell, int i)
 static void spreadOnto(int cell, int i)
 {
     Player* p = playerAt(cell, i % WIDTH, i / WIDTH);
-    if(p && stopsPink(*p, cell, i)) return;
-    tiles[cell][i] = T_PINK;
-    tileHp[cell][i] = ENEMY_HP;
+    if(!p || !stopsPink(*p, cell, i)) placeEnemy(cell, i, T_PINK);
 }
 
 // One square more, picked at random from where it can go. False if it can't go anywhere.
 static bool spreadOnce(int cell)
 {
-    int options[CELL_SIZE], k = 0;
-    for (int i = 0; i < CELL_SIZE; i++) if(pinkCanSpreadTo(cell, i)) options[k++] = i;
-    if(k == 0) return false;
-    spreadOnto(cell, options[random(k)]);
-    return true;
+    int i = randomSquare([&](int k) { return pinkCanSpreadTo(cell, k); });
+    if(i >= 0) spreadOnto(cell, i);
+    return i >= 0;
 }
 
 static void spreadPink(int cell)

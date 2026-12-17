@@ -15,10 +15,12 @@ Controls:
     Ctrl+Z                 undo (up to 10 steps)
     right click            clear a square, clear a cell, or delete a cell
     mouse wheel            scroll (hold Shift to scroll sideways)
+    Level menu             nightcloak the level being edited (or lift it)
 
 The color preview (the eye button) reads its colors from the sketch: the RGB(...)
 values and timings in pixel_game/pixel_config.h, which block uses which color in
-TILE_LOOKS in pixel_game/level.h, and the browser's GLOW in pixel_game/web_page.h.
+TILE_LOOKS in pixel_game/level.h, and the browser's GLOW in pixel_game/web_page.h. Each level's walls
+are in its own colors (WALL_COLORS in pixel_config.h), and a nightcloaked level is shown by night.
 """
 import glob
 import json
@@ -56,6 +58,8 @@ SORTED_PAIRS_PER_ROW = 2   # the alphabetical toolbar: capital and lowercase pai
 EMPTY = 'n'
 GATES = '123456'         # the gate blocks (NUM_GATES in level.h)
 STARTS = 'uU'            # player starts: at most one in a level
+BOSS = 'B'               # the boss: at most one in a level, and never in level A
+ONLY_ONE = (STARTS, BOSS)   # blocks a level has one of at most: placing one moves it there
 DELETE = 'delete'        # the delete tool (not a map character)
 TEST = 'test'            # the test tool (not a map character)
 UNDO_STEPS = 10
@@ -73,9 +77,10 @@ TILES = [
           'from then on, here.'),
     ('U', 'Universal start. Like u, but you always respawn here, and every gate into this level leads here too '
           '(so a u in the same level would mean nothing). One start (u or U) per level.'),
-    ('w', 'Wall. Emerald green, with a shimmer and a glint.'),
+    ('w', 'Wall. In its level\'s own color (level A green, B blue, C purple, D yellow, E red, then round again), '
+          'with a shimmer and a glint.'),
     ('s', 'Secret wall. Looks like a wall, but breaks when you melee it.'),
-    ('z', 'Laser wall. An emerald wall that keeps firing in every open direction.'),
+    ('z', 'Laser wall. A wall that keeps firing (ordinary shots) in every open direction.'),
     ('Z', 'Waiting laser wall. Like z, but only fires when a player lines up with it, in plain sight.'),
     ('f', 'Fire. Flickering orange. Kills you on touch.'),
     ('e', 'Red enemy. Shoots at every player lined up with it, in plain sight (walls, enemies, and shields block its view; fire doesn\'t). 3 health.'),
@@ -96,6 +101,11 @@ TILES = [
           'back at you. It plans a real route through the rooms\' entrances. Surviving comes first: it never steps into '
           'your sword swing or your shots, or attacks where a moving wall or a shot would reach it mid-sweep (rushing you, '
           'it takes your shots). 7 health.'),
+    ('B', 'Boss. 100 health. Nobody who comes into his room can leave it (or use a gate in it) until he\'s dead. He goes '
+          'from state to state at random, each in its own color: an H (until he\'s taken 10 damage); deadly (for 10 seconds, '
+          'hit him or step next to him and you die, and he teleports); firing rounds of lasers across the room (he can\'t be '
+          'hurt then); gone, while the four enemies he spawns are alive; an h in the middle of the room (10 seconds); and once '
+          'he\'s down to 15 health, a b until he dies. Nobody left in his room: he starts over. One per level, never in level A.'),
     ('H', 'Shield enemy. Red: each turn it steps like E, then shoots like e. When a player attacks, its silver shield goes up '
           '3 swing steps later (time for one hit) and stays up a while: then it can\'t move, shoots like h, and only reflected '
           'shots hurt it. It never sees players in ghost mode.'),
@@ -234,6 +244,9 @@ class GameLooks:
                                             table.group(1) if table else ''):
             char = chars.get(char, char.strip("'"))
             self.looks[char] = (look, self.colors.get(color, (0, 0, 0)))
+        walls = re.search(r'WALL_COLORS\[\]\s*=\s*\{(.*?)\n\};', config, re.S)
+        found = [whole(c) for c in re.findall(rgb, walls.group(1))] if walls else []
+        self.walls = [tuple(found[n:n + 3]) for n in range(0, len(found) - 2, 3)] or [((0, 45, 10), (0, 34, 8), (35, 100, 50))]
         glow = re.search(r'const GLOW = ([\d.]+);', read_file(web_page_h or WEB_PAGE_H))
         self.glow = float(glow.group(1)) if glow else 0.3
 
@@ -250,8 +263,22 @@ class GameLooks:
         return '#%02x%02x%02x' % tuple(min(255, round(c * k)) for c in rgb)
 
     def glow_color(self, rgb):
-        """Fire and emerald, which the browser brightens channel by channel (channelGlow() in web_page.h)."""
+        """Fire and walls, which the browser brightens channel by channel (channelGlow() in web_page.h)."""
         return '#%02x%02x%02x' % tuple(round(255 * (c / 255) ** self.glow) for c in rgb)
+
+    def night(self, rgb, lit):
+        """An LED color in a nightcloaked level (cloaked() in draw.cpp): a shade of COLOR_NIGHT as bright as its
+        brightest channel, or by fire (lit), a shade of COLOR_FIRELIGHT, NIGHT_FIRE_GLOW brighter."""
+        tint = self.colors.get('COLOR_FIRELIGHT', (140, 50, 0)) if lit else self.colors.get('COLOR_NIGHT', (30, 60, 255))
+        level = min(255, max(rgb) + (self.number('NIGHT_FIRE_GLOW', 70) if lit else 0))
+        return tuple(c * level // 255 for c in tint)
+
+
+def by_fire(squares, i):
+    """Fire on square i of a cell, or next to it (up, down, left, or right): byFire() in draw.cpp."""
+    x, y = i % SIZE, i // SIZE
+    return any(0 <= nx < SIZE and 0 <= ny < SIZE and squares[ny * SIZE + nx] == 'f'
+               for nx, ny in ((x, y), (x, y - 1), (x + 1, y), (x, y + 1), (x - 1, y)))
 
 
 class Preview:
@@ -299,8 +326,16 @@ class Preview:
         elif now_ms - self.last_glint >= self.looks.number('GLINT_EVERY_MS', 3000):
             self.last_glint, self.glint = now_ms, 2 * (SIZE - 1)
 
-    def color(self, char, key, now_ms):
-        """The screen color of a square. key = (cell x, cell y, square)."""
+    def color(self, char, key, now_ms, walls=0, night=None):
+        """The screen color of a square. key = (cell x, cell y, square). walls: the level's wall colors, by number.
+        night: None by day; in a nightcloaked level, whether the square is by fire (fire itself keeps its colors)."""
+        rgb, by_channel = self.led(char, key, now_ms, walls)
+        if night is not None and self.looks.looks.get(char, ('',))[0] != 'FIRE':
+            return self.looks.screen_color(self.looks.night(rgb, night))
+        return self.looks.glow_color(rgb) if by_channel else self.looks.screen_color(rgb)
+
+    def led(self, char, key, now_ms, walls):
+        """A square's LED color right now, and whether the browser brightens it channel by channel (fire and walls)."""
         look, rgb = self.looks.looks.get(char, (None, (0, 0, 0)))
         if look == 'BLINK':
             rgb = rgb if (now_ms // self.looks.number('BLINK_MS', 250)) % 2 else (0, 0, 0)
@@ -308,7 +343,7 @@ class Preview:
             rgb = rgb if (now_ms // self.looks.number('SWORD_BLINK_MS', 100)) % 2 else (0, 0, 0)
         elif look == 'FIRE':
             level = self.flicker.setdefault(key, random.randint(10, 30))
-            return self.looks.glow_color(tuple(c * level // 40 for c in self.looks.rgb3.get('FIRE_RGB', (255, 80, 0))))
+            return tuple(c * level // 40 for c in self.looks.rgb3.get('FIRE_RGB', (255, 80, 0))), True
         elif look == 'PINK':
             x, y = key[2] % SIZE, key[2] // SIZE
             if any(self.pink[k] >= 0 and self.from_corner(k, x, y) == self.pink[k] for k in range(4)):
@@ -316,19 +351,18 @@ class Preview:
             else:
                 level = self.flicker.setdefault(key, random.randint(10, 30))
                 rgb = tuple(c * level // 40 for c in self.looks.rgb3.get('PINK_RGB', (200, 0, 255)))
-        elif look == 'EMERALD':                # brightened channel by channel, like the browser does
-            i = key[2]
-            pick = lambda name, fallback: self.looks.colors.get(name, fallback)
-            if i % SIZE + i // SIZE == self.glint:
-                return self.looks.glow_color(pick('COLOR_GLINT', (35, 100, 50)))
+        elif look == 'EMERALD':                # in the level's wall colors: base, dark, and glint
+            base, dark, glint = self.looks.walls[walls % len(self.looks.walls)]
+            if key[2] % SIZE + key[2] // SIZE == self.glint:
+                return glint, True
             if now_ms >= self.flip_at.get(key, 0):
                 self.dark[key] = not self.dark.get(key, random.random() < 0.5)
                 self.flip_at[key] = now_ms + random.randint(self.looks.number('EMERALD_MIN_MS', 500),
                                                             self.looks.number('EMERALD_MAX_MS', 1000))
-            return self.looks.glow_color(pick('COLOR_EMERALD_DARK', (0, 34, 8)) if self.dark[key] else pick('COLOR_EMERALD', (0, 45, 10)))
+            return (dark if self.dark[key] else base), True
         elif look is None:
             rgb = (0, 0, 0)
-        return self.looks.screen_color(rgb)
+        return rgb, False
 
 
 # =====================================================================
@@ -341,22 +375,25 @@ class Preview:
 #     exits:  {(cell x, cell y, square) of a gate: the square of that gate it leads to, in the
 #             level the gate joins}. Every gate square has one, always (see repair_exits).
 #     spot:   where its square is in the world view, in the world view's grid
+#     night:  whether it's nightcloaked (see COLOR_NIGHT in pixel_config.h)
+#     walls:  which of the wall colors it has, by number round the cycle (see wall_number). None:
+#             its own place in the world. (Only a test's world sets it, to keep each level's.)
 # =====================================================================
 def blank_cell():
     return [EMPTY] * (SIZE * SIZE)
 
 
 class Level:
-    def __init__(self, cells=None, powers=None, gates=None, spot=(0, 0), exits=None):
+    def __init__(self, cells=None, powers=None, gates=None, spot=(0, 0), exits=None, night=False, walls=None):
         self.cells = {} if cells is None else cells
         self.powers = {} if powers is None else powers
         self.gates = {} if gates is None else gates
         self.exits = {} if exits is None else exits
-        self.spot = spot
+        self.spot, self.night, self.walls = spot, night, walls
 
     def copy(self):
         return Level({key: list(squares) for key, squares in self.cells.items()}, dict(self.powers), dict(self.gates),
-                     self.spot, dict(self.exits))
+                     self.spot, dict(self.exits), self.night, self.walls)
 
     def find(self, chars):
         """Every (cell x, cell y, square) holding any of these characters, top to bottom, then left to right."""
@@ -375,6 +412,11 @@ def level_name(number):
         number, letter = divmod(number - 1, 26)
         name = chr(ord('A') + letter) + name
     return name
+
+
+def wall_number(levels, k):
+    """Which wall colors level k has, round the cycle (see WALL_COLORS in pixel_config.h): its own place in the world."""
+    return k if levels[k].walls is None else levels[k].walls
 
 
 def level_number(name):
@@ -489,7 +531,7 @@ def free_spot(levels, near):
 
 def read_level(path):
     """Reads a .level file, which holds a whole world: for each level, 'level NAME X Y' (where it is in
-    the world view), then 'cell X Y' and its 9 rows for each cell, 'power CELLX CELLY X Y NAME' for each
+    the world view, and 'nightcloaked' after that if it is), then 'cell X Y' and its 9 rows for each cell, 'power CELLX CELLY X Y NAME' for each
     9, and 'exit CELLX CELLY X Y  CELLX CELLY X Y' for each gate square (the square it leads to, in the
     level its gate joins). At the end, 'gate G NAME NAME' for each gate number that joins two levels.
     A file from before there were levels (no 'level' lines) is one level, A. Gate squares with no exit
@@ -501,7 +543,7 @@ def read_level(path):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            new_level = re.fullmatch(r'level\s+([A-Z]+)\s+(-?\d+)\s+(-?\d+)', line)
+            new_level = re.fullmatch(r'level\s+([A-Z]+)\s+(-?\d+)\s+(-?\d+)(\s+nightcloaked)?', line)
             gate = re.fullmatch(r'gate\s+([' + GATES + r'])\s+([A-Z]+)\s+([A-Z]+)', line)
             two_numbers = re.fullmatch(r'gate\s+([A-Z]+)\s+([' + GATES + r'])\s+([A-Z]+)\s+([' + GATES + r'])', line)
             exit_ = re.fullmatch(r'exit' + r'\s+(-?\d+)' * 8, line)
@@ -511,7 +553,7 @@ def read_level(path):
             if new_level:
                 if level_number(new_level.group(1)) != len(levels):
                     raise ValueError(f'line {number} of {name}: the levels must be in order, starting with A')
-                level, key = Level(spot=(int(new_level.group(2)), int(new_level.group(3)))), None
+                level, key = Level(spot=(int(new_level.group(2)), int(new_level.group(3))), night=bool(new_level.group(4))), None
                 levels.append(level)
             elif gate or two_numbers:
                 if two_numbers and two_numbers.group(2) != two_numbers.group(4):
@@ -561,7 +603,7 @@ def sorted_cells(cells):
 def write_level(path, levels):
     lines = ['# Gambeson world, made with Gambeson Level Maker']
     for k, level in enumerate(levels):
-        lines.append(f'level {level_name(k)} {level.spot[0]} {level.spot[1]}')
+        lines.append(f'level {level_name(k)} {level.spot[0]} {level.spot[1]}' + (' nightcloaked' if level.night else ''))
         for x, y in sorted_cells(level.cells):
             lines.append(f'cell {x} {y}')
             lines += [''.join(level.cells[(x, y)][r * SIZE:(r + 1) * SIZE]) for r in range(SIZE)]
@@ -575,6 +617,13 @@ def write_level(path, levels):
                 lines.append(f'gate {gate} {level_name(k)} {level_name(to)}')
     with open(path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
+
+
+def read_wall_names(config_h=None):
+    """Each kind of wall colors, in order, from 'enum WallColor' in pixel_config.h (like WALLS_GREEN)."""
+    enum = re.search(r'enum WallColor \{(.*?)\};', read_file(config_h or CONFIG_H), re.S)
+    names = re.findall(r'WALLS_\w+', enum.group(1)) if enum else []
+    return names or ['WALLS_GREEN']
 
 
 def read_power_kinds(header=None):
@@ -601,6 +650,11 @@ def level_problems(levels, kinds):
             return f'{called} needs a player start (u or U): it\'s where the game begins.'
         if len(starts) > 1:
             return f'{called} has {len(starts)} player starts (u and U). It can only have one.'
+        bosses = level.find(BOSS)
+        if k == 0 and bosses:
+            return f'{called} can\'t have a boss (B): {"it" if len(levels) == 1 else "level A"} is where the game starts.'
+        if len(bosses) > 1:
+            return f'{called} has {len(bosses)} bosses (B). It can only have one.'
         for gate in GATES:                         # (the Level Maker never makes these: a file someone edited could)
             squares, to = level.find(gate), level.gates.get(gate)
             if squares and to is None:
@@ -623,9 +677,9 @@ def level_problems(levels, kinds):
     return None
 
 
-def to_cpp(levels):
+def to_cpp(levels, config_h=None):
     """The world as the C++ for level.h: each level's rooms and power-ups, then the list of levels."""
-    lines = []
+    lines, walls = [], read_wall_names(config_h)
     for k, level in enumerate(levels):
         name = level_name(k)
         lines += [f'// Level {name}', f'constexpr Cell ROOMS_{name}[] = {{']
@@ -649,21 +703,25 @@ def to_cpp(levels):
         if not level.exits:
             lines.append('    {0, 0, -1, -1,  0, 0, -1, -1},   // no gates in this level')
         lines += ['};', '']
-    lines += ["// Every level. The game starts in the first. The last list is which level each gate number joins",
-              "// ('1' first): another level, by its place in this list from 0, or -1.",
+    lines += ["// Every level. The game starts in the first. The list in it is which level each gate number joins",
+              "// ('1' first): another level, by its place in this list from 0, or -1. Then its wall colors, and",
+              "// whether it's nightcloaked.",
               'constexpr Level LEVELS[] = {']
     for k, level in enumerate(levels):
         name = level_name(k)
         gates = ', '.join(str(level.gates.get(gate, -1)) for gate in GATES)
         joins = ', '.join(f'{gate} to {level_name(to)}' for gate, to in sorted(level.gates.items()))
+        night = 'true' if level.night else 'false'
         lines.append(f'    {{ROOMS_{name}, lengthOf(ROOMS_{name}), POWER_UPS_{name}, lengthOf(POWER_UPS_{name}), '
-                     f'EXITS_{name}, lengthOf(EXITS_{name}), {{{gates}}}}},' + f'   // {name}' + (f': gate {joins}' if joins else ''))
+                     f'EXITS_{name}, lengthOf(EXITS_{name}), {{{gates}}}, {walls[wall_number(levels, k) % len(walls)]}, {night}}},'
+                     + f'   // {name}' + (f': gate {joins}' if joins else '') + (', nightcloaked' if level.night else ''))
     lines.append('};')
     return '\n'.join(lines) + '\n'
 
 
 def export_to_header(levels, header=None):
-    """Replaces the code between the LEVELMAKER markers in level.h."""
+    """Replaces the code between the LEVELMAKER markers in level.h (with the wall color names from the
+    pixel_config.h beside it)."""
     header = header or LEVEL_H
     with open(header, encoding='utf-8') as f:
         text = f.read()
@@ -672,7 +730,7 @@ def export_to_header(levels, header=None):
         raise ValueError(f'{header} is missing the "{START_MARK}" and "{END_MARK}" lines')
     after_start = text.index('\n', start) + 1
     with open(header, 'w', encoding='utf-8') as f:
-        f.write(text[:after_start] + to_cpp(levels) + text[end:])
+        f.write(text[:after_start] + to_cpp(levels, os.path.join(os.path.dirname(header), 'pixel_config.h')) + text[end:])
 
 
 # =====================================================================
@@ -851,6 +909,7 @@ COSTS = {
     'nine':  {'ram': PICKUP_RAM, 'storage': 22},   # what it is, in PICKUPS (+ its line in POWER_UPS)
     'eight': {'ram': PICKUP_RAM, 'storage': 2},
     'hunter': {'ram': 400, 'storage': 0},    # a Hunter, and a spare set of enemy timers for the room it keeps awake
+    'boss': {'ram': 80, 'storage': 0},       # the boss's own Hunter (he is a 'b' in one state; the rest of him is always there)
     'entrance': {'ram': 20, 'storage': 0},   # an Entrance (a doorway, from one side), and b's route-planning notes for it
     'gate': {'ram': 0, 'storage': 32},       # its line in EXITS: where it leads
     'level': {'ram': 0, 'storage': 32},      # its line in LEVELS
@@ -883,7 +942,7 @@ def level_counts(cells):
     """How many of each costly thing a level has."""
     squares = [c for room in cells.values() for c in room]
     return {'room': len(cells), 'mover': sum(squares.count(c) for c in 'xyXY'),
-            'nine': squares.count('9'), 'eight': squares.count('8'), 'hunter': squares.count('b'),
+            'nine': squares.count('9'), 'eight': squares.count('8'), 'hunter': squares.count('b'), 'boss': squares.count(BOSS),
             'entrance': count_entrances(cells), 'gate': sum(squares.count(c) for c in GATES), 'level': 1}
 
 
@@ -912,9 +971,10 @@ def read_header_world(header=None):
         levels.append(Level(cells))
     table = re.search(r'constexpr Level LEVELS\[\] = \{(.*?)\n\};', block, re.S)
     for k, line in enumerate(table.group(1).strip().splitlines() if table else []):
-        joins = re.search(r'\{(-?\d+(?:,\s*-?\d+)*)\}\},', line.split('//')[0])
+        joins = re.search(r'\{(-?\d+(?:,\s*-?\d+)*)\}(?:,\s*\w+,\s*(true|false))?\},', line.split('//')[0])
         if k < len(levels) and joins:
             levels[k].gates = {gate: int(to) for gate, to in zip(GATES, joins.group(1).split(',')) if int(to) >= 0}
+            levels[k].night = joins.group(2) == 'true'
     if not levels or not all(level.cells for level in levels):
         raise ValueError('level.h has no rooms')
     return levels
@@ -1014,7 +1074,8 @@ def test_world(levels, number, chosen, start):
     """The world for a test: the chosen cells of level 'number' as its first level, with the player start
     moved to start = (cell x, cell y, square). Then, from each level their gates join, the rooms those
     gates lead to (and that level's U's room, where gates into it lead), so you can test going through
-    them and back. Gates leading anywhere else are walls in the test."""
+    them and back. Gates leading anywhere else are walls in the test. Each level keeps its wall colors
+    and its night."""
     picked = {number: set(chosen)}
     for square, to in sorted(levels[number].exits.items()):
         if square[:2] in chosen:
@@ -1034,7 +1095,8 @@ def test_world(levels, number, chosen, start):
         gates = {gate: renumber[to] for gate, to in level.gates.items() if to in renumber}
         exits = {square: to for square, to in level.exits.items()
                  if square[:2] in cells and level.gates[level.at(square)] in renumber and to[:2] in picked[level.gates[level.at(square)]]}
-        world.append(Level(cells, {key: name for key, name in level.powers.items() if key[:2] in cells}, gates, exits=exits))
+        world.append(Level(cells, {key: name for key, name in level.powers.items() if key[:2] in cells}, gates, exits=exits,
+                           night=level.night, walls=wall_number(levels, k)))
     return world
 
 
@@ -1319,25 +1381,30 @@ class LevelMaker(tk.Tk):
         self.set_zoom(self.zoom * 1.1 ** notches, event.x, event.y)
 
     # ---------- Layout ----------
+    def add_menu(self, name):
+        """One of the menus along the top (drawn by tkinter instead of Windows, so it can follow dark mode)."""
+        button = tk.Menubutton(self.menu_bar, text=name, padx=10, pady=3, relief='flat')
+        button.pack(side='left')
+        menu = tk.Menu(button, tearoff=0)
+        button.config(menu=menu)
+        self.menu_widgets += [button, menu]
+        return menu
+
     def build_menu(self):
-        # Drawn by tkinter instead of Windows, so it can follow dark mode
-        self.menu_bar = tk.Frame(self)
+        self.menu_bar, self.menu_widgets = tk.Frame(self), []
         self.menu_bar.pack(side='top', fill='x')
-        self.file_button = tk.Menubutton(self.menu_bar, text='File', padx=10, pady=3, relief='flat')
-        self.file_button.pack(side='left')
-        self.file_menu = tk.Menu(self.file_button, tearoff=0)
+        self.file_menu = self.add_menu('File')
         self.file_menu.add_command(label='Open...', accelerator='Ctrl+O', command=self.open_file)
         self.file_menu.add_command(label='Save...', accelerator='Ctrl+S', command=self.save_file)
         self.file_menu.add_command(label='Export to level.h', accelerator='Ctrl+E', command=self.export)
-        self.file_button.config(menu=self.file_menu)
-        self.view_button = tk.Menubutton(self.menu_bar, text='View', padx=10, pady=3, relief='flat')
-        self.view_button.pack(side='left')
-        self.view_menu = tk.Menu(self.view_button, tearoff=0)
+        self.view_menu = self.add_menu('View')
         self.view_menu.add_command(label='World view', accelerator='Ctrl+W', command=self.toggle_world)
         self.sorted_tools = tk.BooleanVar(value=True)
         self.view_menu.add_checkbutton(label='Blocks in alphabetical order', variable=self.sorted_tools,
                                        command=self.build_tiles)
-        self.view_button.config(menu=self.view_menu)
+        self.level_menu = self.add_menu('Level')
+        self.night = tk.BooleanVar(value=False)
+        self.level_menu.add_checkbutton(label='Nightcloaked', variable=self.night, command=self.toggle_night)
         self.bind_all('<Control-w>', lambda e: self.toggle_world())
         self.bind_all('<Control-o>', lambda e: self.open_file())
         self.bind_all('<Control-s>', lambda e: self.save_file())
@@ -1656,7 +1723,7 @@ class LevelMaker(tk.Tk):
     def apply_theme(self):
         bar, text, hover = self.theme('bar'), self.theme('text'), self.theme('button')
         self.menu_bar.config(bg=bar)
-        for widget in (self.file_button, self.file_menu, self.view_button, self.view_menu):
+        for widget in self.menu_widgets:
             widget.config(bg=bar, fg=text, activebackground=hover, activeforeground=text)
         for frame in (self.tile_frame, self.icon_frame):
             frame.config(bg=bar)
@@ -1828,8 +1895,10 @@ class LevelMaker(tk.Tk):
         """Colors every square for this moment. Only squares that changed are updated."""
         now = time.monotonic() * 1000
         self.preview.tick(now)
+        walls, night = wall_number(self.levels, self.current), self.edited.night
         for (cx, cy, i), rect in self.rects.items():
-            color = self.preview.color(self.cells[(cx, cy)][i], (cx, cy, i), now)
+            squares = self.cells[(cx, cy)]
+            color = self.preview.color(squares[i], (cx, cy, i), now, walls, by_fire(squares, i) if night else None)
             if self.shown_colors.get((cx, cy, i)) != color:
                 self.canvas.itemconfig(rect, fill=color)
                 self.shown_colors[(cx, cy, i)] = color
@@ -1960,6 +2029,9 @@ class LevelMaker(tk.Tk):
         if self.tool == 'p' and (i % SIZE in (0, SIZE - 1) or i // SIZE in (0, SIZE - 1)):
             self.tell("A p can't go on a cell's border (it never spreads there either).")
             return
+        if self.tool == BOSS and self.current == 0:
+            self.tell("Level A can't have a boss: it's where the game starts. Put him in another level (place a gate to make one).")
+            return
         if self.tool in GATES:              # a gate: where does it lead?
             self.place_gate(cx, cy, i, event)
             return
@@ -1968,8 +2040,8 @@ class LevelMaker(tk.Tk):
         self.on_hover(event)
 
     def place(self, cx, cy, i, char):
-        """Puts a block on a square, making its cell first if it's a dashed one. A start (u or U) moves
-        here from anywhere else in the level: a level has one, at most."""
+        """Puts a block on a square, making its cell first if it's a dashed one. A start (u or U), or the
+        boss, moves here from anywhere else in the level: a level has one of each, at most (see ONLY_ONE)."""
         if (cx, cy) not in self.cells:      # clicking a dashed cell creates it
             before = self.origin(cx, cy)
             self.cells[(cx, cy)] = blank_cell()
@@ -1977,7 +2049,8 @@ class LevelMaker(tk.Tk):
             self.keep_in_place(cx, cy, before)
         if self.cells[(cx, cy)][i] in GATES:   # painting over a gate removes it (see remove_gates)
             self.remove_gates([(cx, cy, i)])
-        for x, y, j in self.edited.find(STARTS) if char in STARTS else []:
+        group = next((chars for chars in ONLY_ONE if char in chars), '')
+        for x, y, j in self.edited.find(group) if group else []:
             self.set_square(x, y, j, EMPTY)
         self.set_square(cx, cy, i, char)
 
@@ -2204,13 +2277,23 @@ class LevelMaker(tk.Tk):
         self.redraw()
 
     def update_level_tag(self):
-        """The top left corner: the level's name (with only one, how to add another), or in the world view, what to do."""
+        """The top left corner: the level's name (with only one, how to add another), or in the world view, what to do.
+        (And the Level menu shows whether this level is nightcloaked.)"""
         if self.world_view:
             text = 'World: click a level to test it' if self.tool == TEST else 'World: click a level to edit it'
         else:
             text = f'Level {level_name(self.current)}' if len(self.levels) > 1 else 'Place a gate to add a level'
+            text += ', nightcloaked' if self.edited.night else ''
         self.level_tag.config(text=text)
         self.level_tag.place(x=24, y=24)
+        self.night.set(self.edited.night)
+
+    def toggle_night(self):
+        """Nightcloaks the level being edited, or lifts it (see COLOR_NIGHT in pixel_config.h)."""
+        self.remember()
+        self.edited.night = self.night.get()
+        self.mark_dirty()
+        self.redraw()
 
     def world_origin(self, number):
         """Top-left pixel of a level's square in the world view (one being dragged: wherever it is now)."""
@@ -2249,8 +2332,8 @@ class LevelMaker(tk.Tk):
             c.create_text(x + WORLD_BOX / 2, y + WORLD_BOX / 2 - 6, text=level_name(k), fill=self.theme('text'),
                           font=('Consolas', 18, 'bold'))
             count = len(level.cells)
-            c.create_text(x + WORLD_BOX / 2, y + WORLD_BOX - 11, text=f'{count} cell' + ('' if count == 1 else 's'),
-                          fill=self.theme('dim_text'), font=('Segoe UI', 8))
+            c.create_text(x + WORLD_BOX / 2, y + WORLD_BOX - 11, text=f'{count} cell' + ('' if count == 1 else 's')
+                          + (', night' if level.night else ''), fill=self.theme('dim_text'), font=('Segoe UI', 8))
         wide = max(x for x, _ in spots) - self.world_min[0]
         tall = max(y for _, y in spots) - self.world_min[1]
         c.config(scrollregion=(0, 0, 2 * WORLD_GAP + wide * WORLD_STEP + WORLD_BOX, 2 * WORLD_GAP + tall * WORLD_STEP + WORLD_BOX))

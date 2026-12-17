@@ -71,7 +71,17 @@ void showText(Player& p, const char* text, bool thenHealth)
 // The title screen, or (dead) the death screen: the title, or the scoreboard if others play on
 void showTitle(Player& p, bool dead)
 {
-    showText(p, TITLE, false);
+    const char* text;
+    switch(p.id)
+    {
+        case 0: text = "GAMBESON"; break;
+        case 1: text = "MANGLEVOID"; break;
+        case 2: text = "SUNROT"; break;
+        case 3: text = "CEREN"; break;
+        case 4: text = "DAMSEL"; break;
+        case 5: text = "CRANE"; break;
+    }
+    showText(p, text, false);
     if(dead) p.screen.mode = SCR_DEAD;
 }
 

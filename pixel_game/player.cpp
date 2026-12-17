@@ -17,7 +17,7 @@ const char* const SWORD_ICON[HEIGHT] = {
     ".........",
 };
 
-static void placePlayer(Player& p, int cell, int x, int y);
+static bool placePlayer(Player& p, int cell, int x, int y);
 
 // =====================================================================
 // Power-ups: what each kind of '9' does (see PowerUp in level.h). Which '9' gives which one
@@ -201,13 +201,16 @@ static void openKeyDoor(Player& p, int cell, int x, int y)
     playIn(cell, SND_DOOR);
 }
 
-// One square that way, unless it's the edge of the map. Walking into a gate asks everyone
-// whether to go through it.
+// Nobody leaves a locked room, by any way at all (see lockedIn)
+static bool mayGoTo(const Player& p, int cell) { return cell == p.cell || !lockedIn(p.cell); }
+
+// One square that way. Walking into a gate asks everyone whether to go through it (see
+// enterGate: while anyone's locked in, it's a wall).
 static void walk(Player& p, int dir)
 {
     int cell, x, y;
     face(p, dir);
-    if(!nextSquare(p.cell, p.x, p.y, DIRS[dir][0], DIRS[dir][1], cell, x, y)) return;
+    if(!nextSquare(p.cell, p.x, p.y, DIRS[dir][0], DIRS[dir][1], cell, x, y) || !mayGoTo(p, cell)) return;
     if(isGate(tileAt(cell, x, y))) {
         enterGate(p, cell, x, y);
         return;
@@ -243,10 +246,12 @@ static void rememberSquare(Player& p)
 }
 
 // Puts a player on a square, possibly in another room, and handles what's there. Moving
-// (or being pushed) takes your shield down.
-static void placePlayer(Player& p, int cell, int x, int y)
+// (or being pushed, or knocked back) takes your shield down. Every way a player goes from
+// square to square comes here, so this is where a locked room keeps them in. False if it did.
+static bool placePlayer(Player& p, int cell, int x, int y)
 {
     bool newRoom = cell != p.cell;
+    if(!mayGoTo(p, cell)) return false;
     if(newRoom) leaveRoom(p);
     p.shielded = false;
     rememberSquare(p);
@@ -254,6 +259,7 @@ static void placePlayer(Player& p, int cell, int x, int y)
     if(newRoom) play(p, SND_EDGE);
     else play(p, SND_MOVE);
     arrive(p);
+    return true;
 }
 
 // Moves a player one square that way (into the next room off the edge of theirs), by
@@ -261,9 +267,7 @@ static void placePlayer(Player& p, int cell, int x, int y)
 bool pushPlayer(Player& p, int dx, int dy)
 {
     int cell, x, y;
-    if(!nextSquare(p.cell, p.x, p.y, dx, dy, cell, x, y) || !walkable(cell, x, y)) return false;
-    placePlayer(p, cell, x, y);
-    return true;
+    return nextSquare(p.cell, p.x, p.y, dx, dy, cell, x, y) && walkable(cell, x, y) && placePlayer(p, cell, x, y);
 }
 
 // =====================================================================
@@ -397,8 +401,8 @@ void pointShield(Player& p)
     if(result == SHOVE_PUSHED || result == SHOVE_PINNED) shieldHit(p);
 }
 
-// Knocked back to the square you were on before this one. Not if you teleported here, or
-// if someone or something is on that square now.
+// Knocked back to the square you were on before this one. Not if you teleported here, if
+// someone or something is on that square now, or if it's out of a locked room.
 static void knockBack(Player& p) { if(p.hasPrev && walkable(p.prevCell, p.prevX, p.prevY)) placePlayer(p, p.prevCell, p.prevX, p.prevY); }
 
 // Something hit your shield. After SHIELD_BREAK_HITS hits it breaks (let go of B to raise
@@ -568,7 +572,7 @@ static void breakSecret(int cell, char& t)
 }
 
 // The swing hurts enemies (a silver one, not at all) and other players, breaks secret
-// walls, and turns switches on
+// walls, turns switches on, and strikes the boss's own body
 static void swingLands(Player& p, int x, int y)
 {
     char& t = tileAt(p.cell, x, y);
@@ -577,6 +581,7 @@ static void swingLands(Player& p, int x, int y)
     else if(hasHealth(t) && !silverNow(p.cell, t)) damageTile(p.cell, x, y, MELEE_DAMAGE, p.id);
     else if(t == T_SECRET) breakSecret(p.cell, t);
     else if(isSwitch(t)) switchOn(p.cell, y * WIDTH + x);
+    else if(isBossBody(t)) bossStruck(p.id);
     Player* other = playerAt(p.cell, x, y);
     if(other && other != &p) hurtPlayer(*other, PLAYER_DAMAGE, p.id);
 }

@@ -25,6 +25,7 @@ const int BUTTON_PINS[NUM_BUTTONS] = {14, 13, 26, 27, 33, 25};
 
 #define HOTSPOT_NAME     "Gambeson Multiplayer Network"
 #define HOTSPOT_PASSWORD "pixelgame"      // at least 8 characters
+const uint8_t HOTSPOT_IP[4] = {192, 168, 4, 1};   // the device's address on its own network (phones get the ones after it)
 #define MAX_PLAYERS      6                // in all: browsers, ESP32s joining as guests, and the
                                           // device's own buttons all share these
 #define MAX_CONNECTIONS  (MAX_PLAYERS + 1)   // one more, so whoever comes next is told the game is full
@@ -76,6 +77,23 @@ const int HUNTER_KILL_COST = 1;             // how many steps b counts for killi
 const int HUNTER_LOOKAHEAD = 16;            // moving-wall steps b looks ahead: a whole back-and-forth trip
 const int HUNTER_DODGE_RANGE = 3;           // how close your shot can get before b steps out of its way
 const int HUNTER_REFLECT_CHANCE = 10;       // a shot it can't dodge: a 1 in this chance it bounces it back
+const int BOSS_HP           = 100;          // 'B' (see boss.cpp)
+const int BOSS_HUNT_HP      = 15;           // ...once he's down to this, he can turn into a 'b'
+const int BOSS_GUARD_DAMAGE = 10;           // ...as an 'H', he stays one until he's taken this much
+const unsigned long BOSS_DEATH_MS  = 10000; // ...how long touching him kills you
+const unsigned long BOSS_SILVER_MS = 10000; // ...how long he's an 'h'
+const int BOSS_SPAWN_AGAIN  = 60;           // ...after spawning enemies, the % chance he spawns more
+const int BOSS_ROUNDS_MIN   = 5;            // ...his laser rounds: how many
+const int BOSS_ROUNDS_MAX   = 10;
+const int BOSS_LASERS_MIN   = 3;            // ...and how many lasers in each
+const int BOSS_LASERS_MAX   = 7;
+const unsigned long LASER_BLINK_MS  = 30;   // a laser's warning: on this long, then off this long...
+const int LASER_WARNINGS_MIN = 2;           // ...this many times (picked at random for each laser)
+const int LASER_WARNINGS_MAX = 5;
+const unsigned long LASER_BURN_MS   = 60;   // then it burns, this long...
+const unsigned long LASER_TICK_MS   = FRAME_MS;   // ...hurting everything in it once every this long
+const int LASER_DAMAGE      = 1;
+const int LASER_WARNING_DIM = 5;            // the warning is the laser's color, this many times dimmer
 const int MELEE_DAMAGE    = 2;              // to enemies
 const int SHOT_DAMAGE     = 1;              // to enemies
 const int PLAYER_DAMAGE   = 1;              // anything that hurts a player (except fire and moving walls)
@@ -100,7 +118,7 @@ const int NOISE_RATE_US = 2000;             // higher = deeper static
 // =====================================================================
 // Colors. Which map character uses which color is in TILE_LOOKS in level.h.
 // Gambeson Level Maker reads the RGB(...) values here for its color preview,
-// and browsers get the fire and emerald colors here (they brighten those their own way).
+// and browsers get the fire and wall colors here (they brighten those their own way).
 // =====================================================================
 constexpr uint32_t RGB(uint8_t r, uint8_t g, uint8_t b) { return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b; }
 
@@ -129,9 +147,12 @@ const uint32_t COLOR_SWITCH      = RGB(0, 255, 0);      // 'q' (blinking) and 'Q
 const uint32_t COLOR_SWITCH_ON   = RGB(0, 0, 255);      // a 'q' that's on: blue
 const uint32_t COLOR_POWERUP     = RGB(255, 0, 255);
 const uint32_t COLOR_WHITE       = RGB(255, 255, 255);
-const uint32_t COLOR_EMERALD      = RGB(0, 45, 10);     // walls
-const uint32_t COLOR_EMERALD_DARK = RGB(0, 34, 8);      // the shimmer's darker shade
-const uint32_t COLOR_GLINT        = RGB(35, 100, 50);   // just a bit lighter than emerald
+const uint32_t COLOR_LASER       = RGB(255, 0, 120);    // the boss's lasers, and the boss while he fires them
+// The boss, in each of his states (see boss.cpp). As an 'H' with its shield up, he's COLOR_SILVER.
+const uint32_t COLOR_BOSS_GUARD  = RGB(160, 0, 0);      // an 'H': a darker red than other enemies
+const uint32_t COLOR_BOSS_DEATH  = RGB(255, 255, 0);    // touch him and die: yellow, blinking fast
+const uint32_t COLOR_BOSS_SILVER = RGB(200, 255, 255);  // an 'h': icy white
+const uint32_t COLOR_BOSS_HUNT   = RGB(255, 120, 0);    // a 'b': orange
 
 const uint8_t FIRE_RGB[3]  = {255, 80, 0};
 const uint8_t PINK_RGB[3]  = {0x68, 0x1f, 0xce};       // 'p': flickers like fire, in purple (#681fce)
@@ -143,3 +164,25 @@ const uint32_t LIGHTNING_COLORS[4] = {
     RGB(255, 255, 255),   // 2: full white
     RGB(150, 190, 255),   // 3: pale blue
 };
+
+// Walls ("emerald"): each shimmers between its level's base color and a darker shade, with a
+// lighter glint sweeping across. Each level has its own (Level.walls in level.h): Gambeson Level
+// Maker gives them out in this order, level A first, round and round. A new one goes in both lists.
+enum WallColor { WALLS_GREEN, WALLS_BLUE, WALLS_PURPLE, WALLS_YELLOW, WALLS_RED, NUM_WALL_COLORS };
+struct WallShades { uint32_t base, dark, glint; };
+const WallShades WALL_COLORS[] = {
+    {RGB(0, 45, 10), RGB(0, 34, 8),  RGB(35, 100, 50)},    // green (the first emerald)
+    {RGB(0, 10, 45), RGB(0, 8, 34),  RGB(35, 50, 100)},    // blue
+    {RGB(20, 0, 45), RGB(15, 0, 34), RGB(80, 35, 100)},    // purple
+    {RGB(45, 35, 0), RGB(34, 26, 0), RGB(100, 90, 35)},    // yellow
+    {RGB(45, 0, 0),  RGB(34, 0, 0),  RGB(100, 35, 35)},    // red
+};
+static_assert(sizeof(WALL_COLORS) / sizeof(WALL_COLORS[0]) == NUM_WALL_COLORS, "Give each WallColor its shades in WALL_COLORS");
+
+// Nightcloaked levels (Level.nightcloaked in level.h): everything is a shade of COLOR_NIGHT, as bright as
+// its brightest channel, except fire and enemies' shots and lasers. On fire and next to it (up, down,
+// left, or right), it's a shade of COLOR_FIRELIGHT instead, NIGHT_FIRE_GLOW brighter (0 to 255), so even
+// bare floor there glows (0: it doesn't).
+const uint32_t COLOR_NIGHT     = RGB(30, 60, 255);
+const uint32_t COLOR_FIRELIGHT = RGB(140, 50, 0);      // a dark orange
+const int NIGHT_FIRE_GLOW      = 70;

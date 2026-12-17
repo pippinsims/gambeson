@@ -15,7 +15,8 @@
 //   level.h             what each map character means, and every room
 //   game.cpp            the game: what the sketch calls (see game.h), each frame, and the world
 //   world.h             what the game's parts share, and a list of them (input.cpp, player.cpp,
-//                       enemies.cpp, walls.cpp, hunter.cpp, shots.cpp, screens.cpp, draw.cpp)
+//                       enemies.cpp, walls.cpp, hunter.cpp, routes.cpp, boss.cpp, shots.cpp,
+//                       lasers.cpp, screens.cpp, draw.cpp)
 //   sounds.h            sound effects
 //   font.h              letters for text screens
 //   pixel_hardware.cpp  LEDs, buttons, buzzer

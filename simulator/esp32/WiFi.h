@@ -48,6 +48,7 @@ public:
     bool softAP(const char* ssid, const char* passphrase = NULL, int channel = 1, int ssid_hidden = 0,
                 int max_connection = 4, bool ftm_responder = false);
     IPAddress softAPIP();
+    bool softAPConfig(IPAddress local_ip, IPAddress gateway, IPAddress subnet);
     bool mode(wifi_mode_t m);
     wl_status_t begin(const char* ssid, const char* passphrase = NULL);
     wl_status_t status();

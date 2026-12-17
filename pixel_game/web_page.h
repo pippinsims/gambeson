@@ -71,7 +71,7 @@ const char WEB_PAGE[] = R"PAGE(<!DOCTYPE html>
 const BUTTONS = { w: 0, s: 1, a: 2, d: 3, j: 4, k: 5 };
 const GLOW = 0.2;       // LEDs look brighter than their numbers. Lower = brighter screen.
                         // (Most colors are brightened as a whole, so they keep their hue: see vivid.
-                        // Fire and emerald are brightened channel by channel: see channelGlow.)
+                        // Fire and walls are brightened channel by channel: see channelGlow.)
 const VOLUME = 0.08;
 
 const canvas = document.getElementById('screen');
@@ -104,16 +104,19 @@ function connect() {
 }
 
 // The device's settings from pixel_config.h, sent when the page connects (hotspot.cpp
-// lists them). A shorter message, from an older device: the page keeps its own values.
+// lists them): after the fire's color, each level's wall colors (base, dark, glint), as many
+// as there are. A shorter message, from an older device: the page keeps its own values.
 function setup(msg) {
     const rgb = at => [msg.getUint8(at), msg.getUint8(at + 1), msg.getUint8(at + 2)];
     noiseRateUs = msg.getUint16(1);
     if (msg.byteLength < 19) return;
     glintEveryMs = msg.getUint16(3);
     glintStepMs = msg.getUint16(5);
-    emerald = rgb(10);
-    glintColor = rgb(16);
-    learnGlowing(rgb(7), [emerald, rgb(13), glintColor]);
+    const walls = [];
+    for (let at = 10; at + 3 <= msg.byteLength; at += 3) walls.push(rgb(at));
+    emerald = walls[0];
+    glintColor = walls[2];
+    learnGlowing(rgb(7), walls);
 }
 
 function sendButton(button, down) {
@@ -121,19 +124,19 @@ function sendButton(button, down) {
 }
 
 // ---------- Screen ----------
-// Fire and emerald are brightened channel by channel. That lifts their dim channels the
-// most, which gives fire its yellow-orange flames and emerald its blue-green, with its two
-// shades and the glint easy to tell apart. Fire is FIRE_RGB at one of 40 flicker levels
-// (dim() in draw.cpp), and emerald is one of its three LED colors (COLOR_EMERALD, _DARK,
-// COLOR_GLINT), so the page knows them when it sees them. Everything else is vivid.
+// Fire and walls are brightened channel by channel. That lifts their dim channels the
+// most, which gives fire its yellow-orange flames and green walls their blue-green, with
+// each level's two wall shades and its glint easy to tell apart. Fire is FIRE_RGB at one of
+// 40 flicker levels (dim() in draw.cpp), and a wall is one of the WALL_COLORS (pixel_config.h),
+// so the page knows them when it sees them. Everything else is vivid.
 const glowColors = new Set();
-function learnGlowing(fire, emeralds) {
+function learnGlowing(fire, walls) {
     glowColors.clear();
     for (let level = 1; level <= 40; level++) {
         const [r, g, b] = fire.map(c => Math.floor(c * level / 40));
         glowColors.add((r << 16) | (g << 8) | b);
     }
-    for (const [r, g, b] of emeralds) glowColors.add((r << 16) | (g << 8) | b);
+    for (const [r, g, b] of walls) glowColors.add((r << 16) | (g << 8) | b);
 }
 learnGlowing([255, 80, 0], [[0, 45, 10], [0, 34, 8], [35, 100, 50]]);   // (pixel_config.h's, until the device sends its own)
 
